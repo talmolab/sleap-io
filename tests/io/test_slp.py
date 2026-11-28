@@ -12788,12 +12788,12 @@ def test_point_table_with_mismatched_columns_raises(tmp_path):
         load_slp(str(path))
 
 
-@pytest.mark.parametrize("clean", [None, True])
+@pytest.mark.parametrize("clean", [True, False])
 @pytest.mark.parametrize("path", LEGACY_SLP_FIXTURES)
 def test_legacy_fixtures_train_identically(tmp_path, path, clean):
     """Old files give the same `numpy()` as before, eagerly, lazily and re-saved.
 
-    That holds with the points as stored (the default) and with the clean-up.
+    That holds with the default clean-up (`True`) and with raw points kept (`False`).
     """
     with h5py.File(path, "r") as f:
         format_id = float(f["metadata"].attrs["format_id"])
@@ -12834,7 +12834,6 @@ def test_legacy_fixtures_train_identically(tmp_path, path, clean):
                     assert np.isnan(inst.points["xy"][hidden]).all()
 
 
-@pytest.mark.usefixtures("v3_defaults")
 def test_hidden_complete_point_reads_without_location(slp_legacy_hidden_complete):
     """A hidden point flagged `complete` loses its stale coordinates on read."""
     with h5py.File(slp_legacy_hidden_complete, "r") as f:
@@ -12881,7 +12880,6 @@ def test_h5wasm_legacy_file_reads(tmp_path, slp_legacy_h5wasm_flat, lazy):
         ("tests/data/slp/predictions_1.2.7_provenance_and_tracking.slp", 21),
     ],
 )
-@pytest.mark.usefixtures("v3_defaults")
 def test_legacy_prediction_files_hide_points_without_location(path, n_cleared):
     """Visible predicted points with NaN coordinates read as hidden."""
     raw = read_hdf5_dataset(path, "pred_points")

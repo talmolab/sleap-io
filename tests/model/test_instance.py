@@ -1954,7 +1954,7 @@ def test_name_invariant_survives_downstream_operations(cls, method, tmp_path):
         dst_labels.merge(src_labels)
         _assert_matches(dst_labels[0][0], expected_src)
 
-    # 5. SLP save / load round-trip
+    # 5. SLP save / load round-trip (format 3.0 preserves occluded coordinates)
     skel_slp = Skeleton(
         ["nose", "ear_L", "ear_R", "tail"], symmetries=[("ear_L", "ear_R")]
     )
@@ -1971,7 +1971,7 @@ def test_name_invariant_survives_downstream_operations(cls, method, tmp_path):
         skeletons=[skel_slp],
     )
     slp_path = tmp_path / f"swapped_{cls.__name__}_{method}.slp"
-    labels_slp.save(slp_path)
+    labels_slp.save(slp_path, slp_version="v3")
     loaded = load_slp(slp_path)
     _assert_matches(loaded[0][0], expected_slp)
 
