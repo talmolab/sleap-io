@@ -80,8 +80,12 @@ plugins:
             docstring_options:
               returns_multiple_items: false
             docstring_section_style: table  # table, list, spacy
-            force_inspection: true  # Use dynamic imports for lazy-loaded modules
+            # Static AST analysis avoids duplicating imported classes across
+            # submodule pages; LazyLoaderExtension resolves sleap_io/__init__.py.
+            force_inspection: false
             allow_inspection: true
+            extensions:
+              - hooks/griffe_lazy_loader.py:LazyLoaderExtension
   
 
 

@@ -294,13 +294,17 @@ To trigger an automated build and release (via the [`.github/workflows/build.yml
 
 ## Documentation website
 
+Built documentation is hosted in the separate [`talmolab/sleap-io-docs`](https://github.com/talmolab/sleap-io-docs) repository (`gh-pages` branch) and deployed automatically by GitHub Actions on pushes to `main` (`dev`), releases (`latest` / `prerelease`), and PRs (`pr/<number>/`).
+
+To preview documentation locally:
 1. Install `sleap-io` with the `dev` dependencies:
    - With `uv`: `uv sync --all-extras`
    - With pip: `pip install -e ".[dev]"`
    - With conda: `conda env create -f environment.yml`
-2. Build and tag a new version of the docs: `uv run mike deploy --update-aliases 0.1.4 latest`
-3. Preview live changes locally with: `uv run mike serve`
-4. Manually push a specific version with: `uv run mike deploy --push --update-aliases --allow-empty 0.1.4 latest`
+2. Serve live changes locally with: `uv run mkdocs serve`
+3. Or test a versioned `mike` build locally (without pushing to `origin`):
+   - `uv run mike deploy --update-aliases --ignore-remote-status dev`
+   - `uv run mike serve`
 
 ## Troubleshooting
 
