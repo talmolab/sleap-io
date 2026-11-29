@@ -7,6 +7,7 @@ array shapes, instance selection, and metadata handling.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -335,7 +336,53 @@ def to_numpy(
     return tracks
 
 
-def to_analysis_arrays(
+@dataclass
+class _AnalysisPoseData:
+    """Rich canonical-order pose arrays and slot mappings for Analysis HDF5 export.
+
+    All arrays are in canonical frame-first order:
+    - 4D: `(n_frames, n_tracks, n_nodes, 2)`
+    - 3D: `(n_frames, n_tracks, n_nodes)`
+    - 2D: `(n_frames, n_tracks)`
+
+    Attributes:
+        occupancy: Binary `uint8` matrix of track presence per frame.
+        locations: `float64` `(x, y)` coordinates (`NaN` for masked/missing points).
+        point_scores: `float64` per-point confidence scores (`NaN` if absent).
+        point_states: `int8` `PointState` codes (`0=UNLABELED..3=ABSENT`).
+        point_labeled: `uint8` matrix, 1 if `labeled | visible` else 0.
+        point_verified: `uint8` matrix, 1 if `verified` else 0.
+        instance_scores: `float64` per-instance confidence scores (`NaN` if absent).
+        tracking_scores: `float64` per-instance tracking scores (`NaN` if absent).
+        instance_is_predicted: `uint8` matrix, 1 for `PredictedInstance`, 0 otherwise.
+        track_names: List of surviving track name strings (length `n_tracks`).
+        tracks: List of surviving `Track` objects (`None` entries when untracked).
+        first_frame: Video frame index at frame-axis index 0.
+        last_frame: Video frame index at frame-axis index `n_frames - 1` (inclusive).
+        n_frames: Number of frames along the frame axis.
+        slot_instances: Mapping `(frame_i, track_slot) -> Instance` for occupied slots.
+        instance_to_slot: Mapping `id(inst) -> (video_frame_idx, track_slot)`.
+    """
+
+    occupancy: np.ndarray
+    locations: np.ndarray
+    point_scores: np.ndarray
+    point_states: np.ndarray
+    point_labeled: np.ndarray
+    point_verified: np.ndarray
+    instance_scores: np.ndarray
+    tracking_scores: np.ndarray
+    instance_is_predicted: np.ndarray
+    track_names: list[str]
+    tracks: list[Track | None]
+    first_frame: int
+    last_frame: int
+    n_frames: int
+    slot_instances: dict[tuple[int, int], Instance]
+    instance_to_slot: dict[int, tuple[int, int]]
+
+
+def _build_analysis_pose_data(
     labels: Labels,
     *,
     video: Video | int | None = None,
@@ -343,59 +390,33 @@ def to_analysis_arrays(
     min_occupancy: float = 0.0,
     user_instances: bool = True,
     predicted_instances: bool = True,
-    return_labeled: bool = False,
-) -> tuple:
-    """Build occupancy and point-data matrices for an analysis HDF5 export.
-
-    All returned arrays are in canonical shape (frame-first ordering). This is
-    the shared builder behind `save_analysis_h5`; it reuses the same
-    instance-slotting logic as `to_numpy` so that projects without track
-    assignments keep every instance instead of collapsing to one per frame.
-
-    This is an internal building block — most users should call
-    `sleap_io.save_analysis_h5` instead, which writes these arrays to disk in
-    the SLEAP analysis HDF5 layout.
+    include_occluded: bool = False,
+    start_frame: int | None = None,
+    end_frame: int | None = None,
+) -> _AnalysisPoseData:
+    """Build full canonical-order pose arrays and slot maps for Analysis HDF5.
 
     Args:
-        labels: The `Labels` from which to get data.
+        labels: The `Labels` from which to extract pose arrays.
         video: Video (or video index) to export. If None, uses the first video.
-        all_frames: If True, include all frames from 0 to the end of the video.
-            If False, only include frames from the first labeled frame onward.
-        min_occupancy: Minimum occupancy ratio (0-1) for a track to be kept.
-            0 keeps all non-empty tracks (default SLEAP behavior).
+        all_frames: If True, include all frames from 0 to the end of the video
+            (when `start_frame` is not set).
+        min_occupancy: Minimum track occupancy ratio (0-1) for a track to be kept.
         user_instances: If True, include user instances, preferring them over
             predicted instances.
         predicted_instances: If True, include predicted instances.
-        return_labeled: If True, also return a `point_labeled` matrix as the last
-            element of the tuple.
+        include_occluded: If False (default), `locations` holds `NaN` for all
+            non-visible points. If True, `PointState.OCCLUDED` points keep their
+            estimated `(x, y)` coordinates (`ABSENT` and `UNLABELED` stay `NaN`).
+        start_frame: Optional inclusive start frame index (overrides `all_frames`).
+        end_frame: Optional exclusive end frame index.
 
     Returns:
-        A tuple of (all arrays in canonical shape):
-
-        - occupancy: shape `(n_frames, n_tracks)`, binary `uint8` matrix
-          indicating track presence per frame.
-        - locations: shape `(n_frames, n_tracks, n_nodes, 2)`, point
-          coordinates `(x, y)`.
-        - point_scores: shape `(n_frames, n_tracks, n_nodes)`, per-point
-          confidence.
-        - instance_scores: shape `(n_frames, n_tracks)`, instance confidence.
-        - tracking_scores: shape `(n_frames, n_tracks)`, tracking confidence.
-        - track_names: list of track name strings, length `n_tracks`.
-        - first_frame: first frame index (int).
-        - point_labeled (only with `return_labeled=True`): shape
-          `(n_frames, n_tracks, n_nodes)`, `uint8` matrix that is 1 where a point
-          is labeled (or visible) and 0 for unlabeled points and empty slots.
+        An `_AnalysisPoseData` bundle in canonical frame-first order.
 
     Raises:
-        ValueError: If there are no labeled frames for the selected video.
-
-    Notes:
-        When the project has no `Track` assignments, instances are slotted in
-        arbitrary per-frame order and `n_tracks` is sized to the largest number
-        of instances in any frame (matching `to_numpy(untracked=True)`).
-        Synthetic track names `track_0 ... track_{n-1}` are generated in that
-        case. Per-slot animal identity is arbitrary across frames without real
-        track information, but no data is dropped.
+        ValueError: If there are no labeled frames for the video or if the
+            requested frame range is empty/invalid.
     """
     # Resolve video.
     if video is None:
@@ -411,25 +432,56 @@ def to_analysis_arrays(
         raise ValueError(f"No labeled frames in video: {_redact_names(video.filename)}")
 
     frame_idxs = sorted(lf.frame_idx for lf in lfs)
-    first_frame = 0 if all_frames else frame_idxs[0]
+    if start_frame is not None:
+        if start_frame < 0:
+            raise ValueError(f"start_frame must be >= 0, got {start_frame}.")
+        first_frame = int(start_frame)
+    elif all_frames:
+        first_frame = 0
+    else:
+        if end_frame is not None:
+            in_range = [idx for idx in frame_idxs if idx < end_frame]
+            first_frame = in_range[0] if in_range else frame_idxs[0]
+        else:
+            first_frame = frame_idxs[0]
 
-    # Use video length when available so output spans the full video duration.
-    last_frame = frame_idxs[-1]
-    video_length = len(video)
-    if video_length > 0:
-        last_frame = max(last_frame, video_length - 1)
+    if end_frame is not None:
+        last_frame = int(end_frame) - 1
+    else:
+        last_frame = frame_idxs[-1]
+        video_length = len(video)
+        if video_length > 0:
+            last_frame = max(last_frame, video_length - 1)
+
+    if last_frame < first_frame:
+        raise ValueError(
+            f"Empty frame range: start_frame={first_frame}, end_frame={last_frame + 1}."
+        )
 
     n_frames = last_frame - first_frame + 1
 
     skeleton = labels.skeletons[0]
     node_count = len(skeleton.nodes)
 
-    # Size the track axis. With no track assignments, fall back to untracked
-    # slotting so multi-animal projects keep every instance.
-    untracked = len(labels.tracks) == 0
+    lfs_in_range = [lf for lf in lfs if first_frame <= lf.frame_idx <= last_frame]
+
+    # Size the track axis. Fall back to untracked slotting whenever no exported
+    # pose instance carries a track (e.g. projects with no tracks, or where
+    # tracks belong only to standalone detections or another video/slice), so
+    # untracked poses are never silently dropped.
+    any_tracked_pose = bool(labels.tracks) and any(
+        (
+            (user_instances and type(inst) is Instance)
+            or (predicted_instances and type(inst) is PredictedInstance)
+        )
+        and inst.track is not None
+        for lf in lfs_in_range
+        for inst in lf.instances
+    )
+    untracked = not any_tracked_pose
     if untracked:
         n_instances = _max_instances_per_frame(
-            lfs,
+            lfs_in_range,
             user_instances=user_instances,
             predicted_instances=predicted_instances,
         )
@@ -443,19 +495,22 @@ def to_analysis_arrays(
     occupancy = np.zeros((n_frames, n_tracks), dtype=np.uint8)
     locations = np.full((n_frames, n_tracks, node_count, 2), np.nan, dtype=np.float64)
     point_scores = np.full((n_frames, n_tracks, node_count), np.nan, dtype=np.float64)
+    point_states = np.full(
+        (n_frames, n_tracks, node_count), PointState.UNLABELED, dtype=np.int8
+    )
+    point_labeled = np.zeros((n_frames, n_tracks, node_count), dtype=np.uint8)
+    point_verified = np.zeros((n_frames, n_tracks, node_count), dtype=np.uint8)
     instance_scores = np.full((n_frames, n_tracks), np.nan, dtype=np.float64)
     tracking_scores = np.full((n_frames, n_tracks), np.nan, dtype=np.float64)
-    point_labeled = np.zeros((n_frames, n_tracks, node_count), dtype=np.uint8)
+    instance_is_predicted = np.zeros((n_frames, n_tracks), dtype=np.uint8)
 
-    # Build lookup for frame index -> LabeledFrame.
-    lf_map = {lf.frame_idx: lf for lf in lfs}
+    # Build lookup for frame index -> LabeledFrame (last wins if duplicates exist).
+    lf_map = {lf.frame_idx: lf for lf in lfs_in_range}
+    raw_slot_instances: dict[tuple[int, int], Instance] = {}
 
     # Fill matrices.
-    for frame_idx in range(first_frame, last_frame + 1):
+    for frame_idx, lf in lf_map.items():
         frame_i = frame_idx - first_frame
-        lf = lf_map.get(frame_idx)
-        if lf is None:
-            continue
 
         # Determine which instances go into which track slot.
         if untracked:
@@ -486,15 +541,21 @@ def to_analysis_arrays(
                 continue
 
             occupancy[frame_i, track_i] = 1
-            locations[frame_i, track_i, :, :] = inst.numpy()
+            locations[frame_i, track_i, :, :] = inst.numpy(
+                invisible_as_nan=not include_occluded
+            )
+            point_states[frame_i, track_i, :] = inst.point_states
             point_labeled[frame_i, track_i, :] = (
                 inst.points["labeled"] | inst.points["visible"]
             )
+            point_verified[frame_i, track_i, :] = inst.points["verified"]
+            raw_slot_instances[(frame_i, track_i)] = inst
 
             if hasattr(inst, "tracking_score") and inst.tracking_score is not None:
                 tracking_scores[frame_i, track_i] = inst.tracking_score
 
             if isinstance(inst, PredictedInstance):
+                instance_is_predicted[frame_i, track_i] = 1
                 if "score" in inst.points.dtype.names:
                     point_scores[frame_i, track_i, :] = inst.points["score"]
                 if inst.score is not None:
@@ -505,34 +566,151 @@ def to_analysis_arrays(
     occupancy_ratio = occupied_frames / n_frames
     keep_mask = (occupied_frames > 0) & (occupancy_ratio >= min_occupancy)
 
+    kept_old_indices = np.flatnonzero(keep_mask).tolist()
+    old_to_new = {old_i: new_i for new_i, old_i in enumerate(kept_old_indices)}
+
     if not np.all(keep_mask):
         occupancy = occupancy[:, keep_mask]
         locations = locations[:, keep_mask, :, :]
         point_scores = point_scores[:, keep_mask, :]
+        point_states = point_states[:, keep_mask, :]
+        point_labeled = point_labeled[:, keep_mask, :]
+        point_verified = point_verified[:, keep_mask, :]
         instance_scores = instance_scores[:, keep_mask]
         tracking_scores = tracking_scores[:, keep_mask]
-        point_labeled = point_labeled[:, keep_mask, :]
+        instance_is_predicted = instance_is_predicted[:, keep_mask]
+
+    slot_instances: dict[tuple[int, int], Instance] = {}
+    instance_to_slot: dict[int, tuple[int, int]] = {}
+    for (frame_i, old_track_i), inst in raw_slot_instances.items():
+        new_track_i = old_to_new.get(old_track_i)
+        if new_track_i is not None:
+            slot_instances[(frame_i, new_track_i)] = inst
+            instance_to_slot[id(inst)] = (first_frame + frame_i, new_track_i)
 
     # Build track names sized to the surviving tracks.
     if untracked:
         # Synthesize positional names, renumbered after filtering (no gaps).
         track_names = [f"track_{i}" for i in range(occupancy.shape[1])]
+        surviving_tracks: list[Track | None] = [None] * occupancy.shape[1]
     else:
-        track_names = [
-            track.name for i, track in enumerate(labels.tracks) if keep_mask[i]
+        surviving_tracks = [
+            track for i, track in enumerate(labels.tracks) if keep_mask[i]
         ]
+        track_names = [track.name for track in surviving_tracks]
 
+    return _AnalysisPoseData(
+        occupancy=occupancy,
+        locations=locations,
+        point_scores=point_scores,
+        point_states=point_states,
+        point_labeled=point_labeled,
+        point_verified=point_verified,
+        instance_scores=instance_scores,
+        tracking_scores=tracking_scores,
+        instance_is_predicted=instance_is_predicted,
+        track_names=track_names,
+        tracks=surviving_tracks,
+        first_frame=first_frame,
+        last_frame=last_frame,
+        n_frames=n_frames,
+        slot_instances=slot_instances,
+        instance_to_slot=instance_to_slot,
+    )
+
+
+def to_analysis_arrays(
+    labels: Labels,
+    *,
+    video: Video | int | None = None,
+    all_frames: bool = True,
+    min_occupancy: float = 0.0,
+    user_instances: bool = True,
+    predicted_instances: bool = True,
+    return_labeled: bool = False,
+    include_occluded: bool = False,
+    start_frame: int | None = None,
+    end_frame: int | None = None,
+) -> tuple:
+    """Build occupancy and point-data matrices for an analysis HDF5 export.
+
+    All returned arrays are in canonical shape (frame-first ordering). This is
+    the shared builder behind `save_analysis_h5`; it reuses the same
+    instance-slotting logic as `to_numpy` so that projects without track
+    assignments keep every instance instead of collapsing to one per frame.
+
+    This is an internal building block — most users should call
+    `sleap_io.save_analysis_h5` instead, which writes these arrays to disk in
+    the SLEAP analysis HDF5 layout.
+
+    Args:
+        labels: The `Labels` from which to get data.
+        video: Video (or video index) to export. If None, uses the first video.
+        all_frames: If True, include all frames from 0 to the end of the video.
+            If False, only include frames from the first labeled frame onward.
+        min_occupancy: Minimum occupancy ratio (0-1) for a track to be kept.
+            0 keeps all non-empty tracks (default SLEAP behavior).
+        user_instances: If True, include user instances, preferring them over
+            predicted instances.
+        predicted_instances: If True, include predicted instances.
+        return_labeled: If True, also return a `point_labeled` matrix as the last
+            element of the tuple.
+        include_occluded: If False (default), `locations` holds `NaN` for all
+            non-visible points. If True, `PointState.OCCLUDED` points keep their
+            estimated `(x, y)` coordinates.
+        start_frame: Optional inclusive start frame index (overrides `all_frames`).
+        end_frame: Optional exclusive end frame index.
+
+    Returns:
+        A tuple of (all arrays in canonical shape):
+
+        - occupancy: shape `(n_frames, n_tracks)`, binary `uint8` matrix
+          indicating track presence per frame.
+        - locations: shape `(n_frames, n_tracks, n_nodes, 2)`, point
+          coordinates `(x, y)`.
+        - point_scores: shape `(n_frames, n_tracks, n_nodes)`, per-point
+          confidence.
+        - instance_scores: shape `(n_frames, n_tracks)`, instance confidence.
+        - tracking_scores: shape `(n_frames, n_tracks)`, tracking confidence.
+        - track_names: list of track name strings, length `n_tracks`.
+        - first_frame: first frame index (int).
+        - point_labeled (only with `return_labeled=True`): shape
+          `(n_frames, n_tracks, n_nodes)`, `uint8` matrix that is 1 where a point
+          is labeled (or visible) and 0 for unlabeled points and empty slots.
+
+    Raises:
+        ValueError: If there are no labeled frames for the selected video.
+
+    Notes:
+        When the project has no `Track` assignments, instances are slotted in
+        arbitrary per-frame order and `n_tracks` is sized to the largest number
+        of instances in any frame (matching `to_numpy(untracked=True)`).
+        Synthetic track names `track_0 ... track_{n-1}` are generated in that
+        case. Per-slot animal identity is arbitrary across frames without real
+        track information, but no data is dropped.
+    """
+    pose = _build_analysis_pose_data(
+        labels,
+        video=video,
+        all_frames=all_frames,
+        min_occupancy=min_occupancy,
+        user_instances=user_instances,
+        predicted_instances=predicted_instances,
+        include_occluded=include_occluded,
+        start_frame=start_frame,
+        end_frame=end_frame,
+    )
     arrays = (
-        occupancy,
-        locations,
-        point_scores,
-        instance_scores,
-        tracking_scores,
-        track_names,
-        first_frame,
+        pose.occupancy,
+        pose.locations,
+        pose.point_scores,
+        pose.instance_scores,
+        pose.tracking_scores,
+        pose.track_names,
+        pose.first_frame,
     )
     if return_labeled:
-        return (*arrays, point_labeled)
+        return (*arrays, pose.point_labeled)
     return arrays
 
 
