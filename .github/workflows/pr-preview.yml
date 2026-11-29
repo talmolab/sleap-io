@@ -1,6 +1,7 @@
 # PR-local documentation preview deployment
 # Each PR gets its own isolated preview at https://io.sleap.ai/pr/{number}/
-# This prevents parallel PRs from clobbering each other's docs
+# Deployed to the dedicated talmolab/sleap-io-docs repository (gh-pages branch)
+# so talmolab/sleap-io stays lightweight to clone.
 name: Docs - PR Preview
 
 on:
@@ -9,6 +10,9 @@ on:
     paths:
       - "sleap_io/**"
       - "docs/**"
+      - "hooks/**"
+      - "scripts/gen_ref_pages.py"
+      - "scripts/gen_llms_txt.py"
       - "mkdocs.yml"
       - ".github/workflows/pr-preview.yml"
 
@@ -19,19 +23,19 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write       # To push to gh-pages branch
+  contents: read
   pull-requests: write  # To post comments on PRs
 
 jobs:
   deploy:
     name: Deploy Preview
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0  # Fetch all history for diff computation
+          fetch-depth: 0  # Fetch history for PR diff computation
 
       - name: Setup UV
         uses: astral-sh/setup-uv@v7
@@ -44,7 +48,7 @@ jobs:
       - name: Build docs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EAGER_IMPORT: "1"  # Force eager imports for docs introspection
+          EAGER_IMPORT: "1"
         run: uv run mkdocs build --site-dir _site
 
       - name: Get changed files and generate links
@@ -54,7 +58,7 @@ jobs:
         run: |
           # Get list of changed files in this PR (docs-relevant paths only)
           CHANGED_FILES=$(git diff --name-only origin/${{ github.event.pull_request.base.ref }}...HEAD -- \
-            'docs/**' 'sleap_io/**' 'mkdocs.yml' '.github/workflows/pr-preview.yml' \
+            'docs/**' 'sleap_io/**' 'hooks/**' 'mkdocs.yml' '.github/workflows/pr-preview.yml' \
             2>/dev/null || echo "")
 
           # Convert to space-separated args
@@ -74,10 +78,14 @@ jobs:
       - name: Deploy PR Preview
         uses: JamesIves/github-pages-deploy-action@v4
         with:
+          repository-name: talmolab/sleap-io-docs
+          ssh-key: ${{ secrets.DOCS_DEPLOY_KEY }}
           branch: gh-pages
           folder: _site
           target-folder: pr/${{ github.event.number }}
           commit-message: "Deploy PR #${{ github.event.number }} preview"
+          force: false
+          attempt-limit: 5
 
       - name: Comment on PR
         uses: marocchino/sticky-pull-request-comment@v2
@@ -97,26 +105,55 @@ jobs:
 
   cleanup:
     name: Cleanup Preview
-    if: github.event.action == 'closed'
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout gh-pages
-        uses: actions/checkout@v6
-        with:
-          ref: gh-pages
-
-      - name: Remove PR preview
+      - name: Remove PR preview from sleap-io-docs
+        env:
+          DOCS_DEPLOY_KEY: ${{ secrets.DOCS_DEPLOY_KEY }}
+          PR_NUMBER: ${{ github.event.number }}
         run: |
-          if [ -d "pr/${{ github.event.number }}" ]; then
-            rm -rf "pr/${{ github.event.number }}"
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add -A
-            git commit -m "Remove PR #${{ github.event.number }} preview" || echo "Nothing to commit"
-            git push
-          else
-            echo "Preview directory pr/${{ github.event.number }} does not exist"
-          fi
+          set -euo pipefail
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DOCS_DEPLOY_KEY" > ~/.ssh/docs_deploy_key
+          chmod 600 ~/.ssh/docs_deploy_key
+          ssh-keyscan -t ed25519,rsa github.com >> ~/.ssh/known_hosts
+
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/docs_deploy_key -o IdentitiesOnly=yes"
+          git clone --no-checkout --depth=1 --single-branch --branch gh-pages \
+            git@github.com:talmolab/sleap-io-docs.git docs-repo
+          cd docs-repo
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          for i in {1..3}; do
+            git read-tree --reset HEAD
+            if ! git ls-tree --name-only HEAD "pr/${PR_NUMBER}" | grep -q .; then
+              echo "Preview directory pr/${PR_NUMBER} does not exist"
+              exit 0
+            fi
+
+            git rm -rf --cached "pr/${PR_NUMBER}"
+            NEW_TREE=$(git write-tree)
+            NEW_COMMIT=$(git commit-tree "$NEW_TREE" -p HEAD -m "Remove PR #${PR_NUMBER} preview")
+            git update-ref refs/heads/gh-pages "$NEW_COMMIT"
+
+            if git push origin gh-pages; then
+              echo "Removed PR #${PR_NUMBER} preview"
+              break
+            else
+              echo "Push failed (attempt $i/3)"
+              if [ "$i" -eq 3 ]; then
+                echo "Failed to remove PR preview after 3 attempts"
+                exit 1
+              fi
+              git fetch --depth=1 origin +refs/heads/gh-pages:refs/heads/gh-pages
+              sleep 2
+            fi
+          done
 
       - name: Comment on PR (cleanup)
         uses: marocchino/sticky-pull-request-comment@v2
