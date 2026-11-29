@@ -2931,16 +2931,22 @@ def show(
 
         is_hdf5_analysis = analysis_h5.is_analysis_h5_file(str(path))
 
+    show_load_kwargs: dict[str, Any] = {"open_videos": open_videos, "lazy": use_lazy}
+    if suffix == ".slp":
+        # Preserve raw legacy points so inspection reports on-disk state verbatim.
+        show_load_kwargs["clean_legacy_points"] = False
+
     try:
         if is_hdf5_analysis:
             obj: Any = io_main.load_analysis_h5(str(path))
         else:
-            obj = io_main.load_file(str(path), open_videos=open_videos, lazy=use_lazy)
+            obj = io_main.load_file(str(path), **show_load_kwargs)
     except (IndexError, KeyError):
         # Fall back to eager loading if lazy loading fails
         # (e.g., for files with sessions that require labeled_frames)
         if use_lazy:
-            obj = io_main.load_file(str(path), open_videos=open_videos, lazy=False)
+            show_load_kwargs["lazy"] = False
+            obj = io_main.load_file(str(path), **show_load_kwargs)
         else:
             raise
     except ValueError as e:
@@ -6176,8 +6182,12 @@ def fix(
     needs_video = not dry_run and _needs_video_for_preview(slp_save)
     display_input = _redact_url(str(input_path)) if input_is_url else input_path
     console.print(f"[bold]Loading:[/] {display_input}")
+    fix_load_kwargs: dict[str, Any] = {"open_videos": needs_video}
+    if str(input_path).split("?", 1)[0].split("#", 1)[0].lower().endswith(".slp"):
+        # Load raw legacy points so `sio fix` can diagnose and only clean on opt-in.
+        fix_load_kwargs["clean_legacy_points"] = False
     try:
-        labels = io_main.load_file(str(input_path), open_videos=needs_video)
+        labels = io_main.load_file(str(input_path), **fix_load_kwargs)
     except Exception as e:
         raise click.ClickException(f"Failed to load input file: {e}")
 
