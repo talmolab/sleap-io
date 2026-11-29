@@ -1169,40 +1169,45 @@ point_dtype = np.dtype([
 predicted_point_dtype = np.dtype(point_dtype.descr + [("score", "f8")])
 ```
 
-They load with their points as stored, so an old file loads and saves back with
-the same points: every point is labeled, `complete` is read as `verified`, hidden
-points keep any coordinates they hold, and point states are not changed.
-`Instance.numpy()` returns NaN for hidden points, as in sleap-io 0.9.
+By default (`clean_legacy_points=True`, `legacy_hidden="absent"`), reading an
+older file cleans up its points:
 
-One difference from 0.9 remains for hidden points that keep coordinates (the SLEAP
-GUI leaves the last position on a node it hides): sleap-io 0.10 reads them as
-occluded estimates. An instance whose points are all hidden that way is therefore
-not `is_empty`, `Labels.clean(empty_instances=True)` keeps it, and the COCO and
-Ultralytics exports write those coordinates as occluded keypoints. Load with the
-clean-up below to get 0.9's results. `Labels.source_format_id` says which format
-the labels were loaded from (or last saved to).
+* `complete` is read as `verified`, and every point starts as `labeled=True`;
+* **hidden points lose their stale coordinates** (NaN), becoming
+  `PointState.ABSENT` (`labeled=True`, `visible=False`, `xy=NaN`) so training
+  supervises against them regardless of whatever stale position the SLEAP GUI
+  left behind when toggling visibility off. Un-hiding a node of a cleaned
+  project therefore no longer restores its previous position;
+* **visible points with NaN coordinates become hidden** (`PointState.ABSENT`).
+  This normalizes old prediction files so `n_visible`, `is_empty`,
+  `remove_empty_instances` and the dictionary and dataframe exports count these
+  points as hidden.
 
-An optional clean-up, `load_slp(..., clean_legacy_points=True)` (or the format
-3.0 defaults, `sio.set_v3_defaults(True)` or `SLEAP_IO_V3_DEFAULTS=1`), or
-`labels.clean_legacy_points()` on labels already loaded, changes two things:
+Two opt-in flags customize legacy point reading on `load_slp`, `load_file`, and
+`load_labels_set` (ignored for format 3.0 files):
 
-* **hidden points lose their coordinates** (NaN). The SLEAP GUI keeps stale
-  coordinates on hidden nodes, and `complete` can't tell them apart because the
-  hide toggle sets it. Un-hiding a node of a cleaned project therefore no longer
-  restores its previous position;
-* **visible points with NaN coordinates become hidden.** This changes old
-  prediction files: `n_visible`, `is_empty`, `remove_empty_instances` and the
-  dictionary and dataframe exports then count these points as hidden.
+* `clean_legacy_points=False` preserves the raw stored legacy coordinates and
+  visibility flags verbatim for lossless round-tripping. Hidden points that held
+  coordinates then read as `PointState.OCCLUDED`, so an all-hidden instance is
+  not `is_empty` until `labels.clean_legacy_points()` is called.
+* `legacy_hidden="unlabeled"` upcasts hidden points in older files to
+  `PointState.UNLABELED` (`labeled=False`, `visible=False`, `xy=NaN`), since
+  older SLEAP versions had no way to mark a point as unlabeled. Cannot be
+  combined with `clean_legacy_points=False`.
 
-`labels.clean_legacy_points()` does nothing for labels loaded from (or last saved
-as) format 3.0, or built in memory. A merge keeps the mark of the labels merged
-into, so clean up each old file before merging it into other labels.
+`Labels.source_format_id` reports which format the labels were loaded from (or
+last saved to). `labels.clean_legacy_points()` applies the same clean-up (and
+optional `legacy_hidden="unlabeled"` upcast) in memory and does nothing for
+labels loaded from (or last saved as) format 3.0, or built in memory. A merge
+keeps the mark of the labels merged into, so clean up each old file before
+merging it into other labels.
 
-Two limits come with the 2.x layout. Labels from an old file saved as format 3.0
-keep their stale hidden positions, which then read as occluded estimates for
-good, so clean up first if they are stale. And an occluded estimate saved in the
-2.x layout can't be told from a stale position when the file is read back, so a
-clean-up clears it: save as format 3.0 to keep occluded estimates.
+Two limits come with the 2.x layout. Labels from an old file loaded with
+`clean_legacy_points=False` and saved as format 3.0 keep their stale hidden
+positions, which then read as occluded estimates for good, so clean up first if
+they are stale. And an occluded estimate saved in the 2.x layout can't be told
+from a stale position when the file is read back, so the default clean-up clears
+it: save as format 3.0 to keep occluded estimates.
 
 ### Which layout a save writes
 
@@ -1277,7 +1282,6 @@ file:
 | COCO and Ultralytics `v=0` read as hidden, `v=1` as visible | `v=0` unlabeled, `v=1` occluded | `visibility_encoding`, `v0_as` |
 | COCO fields are not kept | Kept as record metadata | `keep_metadata` |
 | Nodes added by a skeleton change or merge are hidden | Unlabeled | `unmapped` |
-| Files before 3.0 load with their points as stored | Cleaned up (see [Files before 3.0](#files-before-30)) | `clean_legacy_points` |
 
 Explicit options win over them: `slp_version="v2"` still writes the 2.x layout.
 
@@ -2103,7 +2107,7 @@ Minor handling improvements for tracking_score (no schema change from 1.2).
 - Every table is range-checked on read: strictly for 3.0 tables, with a warning for older ones
 - New per-point `labeled` column, so unlabeled points round-trip; `complete` is renamed `verified`
 - Unknown columns are carried through re-saves, and `/metadata` gains an optional `required_features` attribute
-- Older files load with their points as stored; `clean_legacy_points=True` cleans them up (hidden points lose their coordinates and visible points without coordinates become hidden)
+- Older files clean up their points by default (`clean_legacy_points=True`: hidden points lose stale coordinates and stay labeled as `PointState.ABSENT`, and visible points without coordinates become hidden); pass `clean_legacy_points=False` to preserve raw stored points verbatim or `legacy_hidden="unlabeled"` to upcast legacy hidden points to unlabeled
 - Pose and row columns are uncompressed by default; `compression="gzip"` or `"lzf"` compresses them
 - [`LabelImageWriter`][sleap_io.LabelImageWriter] and [`merge_label_images`][sleap_io.merge_label_images] write 3.0 when asked (or when a merged source is 3.0), and lazy saves write session tables loaded from older files in the layout being saved
 - sleap-io 0.9.x and SLEAP refuse to open 3.0 files, so saves write the 2.x layout unless format 3.0 is needed or asked for (see [Which layout a save writes](#which-layout-a-save-writes))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import numpy as np
 
@@ -36,7 +36,8 @@ def load_slp(
     block_size: int = 1 << 20,
     max_blocks: int = 32,
     retries: int = 3,
-    clean_legacy_points: bool | None = None,
+    clean_legacy_points: bool = True,
+    legacy_hidden: Literal["absent", "unlabeled"] = "absent",
     _file_like: Any | None = None,
 ) -> Labels:
     """Load a SLEAP dataset from a local path or HTTP/cloud URL.
@@ -75,11 +76,18 @@ def load_slp(
         retries: Retry count for transient HTTP errors. Default: 3. Ignored for
             local paths.
         clean_legacy_points: Whether to clean up the points of a file older than
-            SLP format 3.0: hidden points lose their coordinates (the SLEAP app
-            keeps stale coordinates on hidden nodes) and visible points without
-            coordinates become hidden. `None` (the default) cleans up only when
-            the format 3.0 defaults are on (`set_v3_defaults`), so an old file
-            loads, and saves back, with its points as stored.
+            SLP format 3.0: hidden points lose their stale coordinates (the SLEAP
+            app keeps stale coordinates on hidden nodes) and visible points
+            without coordinates become hidden, remaining labeled as absent
+            (`PointState.ABSENT`). `True` by default; pass `False` to preserve
+            raw stored legacy points verbatim for lossless round-trips.
+        legacy_hidden: How hidden points in a file older than SLP format 3.0 are
+            read. `"absent"` (the default) keeps them labeled with no location
+            (`labeled=True`, `visible=False`, `xy=NaN`, `PointState.ABSENT`) so
+            training supervises against them. `"unlabeled"` upcasts them to
+            unlabeled (`labeled=False`, `visible=False`, `xy=NaN`,
+            `PointState.UNLABELED`). Ignored for format 3.0 files. Cannot be
+            `"unlabeled"` when `clean_legacy_points=False`.
 
     Returns:
         The dataset as a `Labels` object.
@@ -89,8 +97,10 @@ def load_slp(
             retries, connection failures).
         ImportError: For cloud schemes when the corresponding extra is not
             installed.
-        ValueError: For an unrecognized `stream_mode`, or if the file's SLP format
-            is newer than this sleap-io can read.
+        ValueError: For an unrecognized `stream_mode`, an invalid
+            `legacy_hidden` value (or combining `clean_legacy_points=False` with
+            `legacy_hidden="unlabeled"`), or if the file's SLP format is newer
+            than this sleap-io can read.
 
     See Also:
         Labels.is_lazy: Check if Labels is lazy-loaded.
@@ -135,7 +145,7 @@ def load_slp(
 
         try:
             with (
-                slp._legacy_points_cleanup(clean_legacy_points),
+                slp._legacy_points_cleanup(clean_legacy_points, legacy_hidden),
                 h5py.File(file_like, "r") as f,
             ):
                 reader = (
@@ -168,9 +178,13 @@ def load_slp(
             filename,
             open_videos=open_videos,
             clean_legacy_points=clean_legacy_points,
+            legacy_hidden=legacy_hidden,
         )
     return slp.read_labels(
-        filename, open_videos=open_videos, clean_legacy_points=clean_legacy_points
+        filename,
+        open_videos=open_videos,
+        clean_legacy_points=clean_legacy_points,
+        legacy_hidden=legacy_hidden,
     )
 
 
@@ -1286,7 +1300,9 @@ def load_file(
             the file is cheap). If `False`, never sniff; raise `ValueError` on an
             ambiguous URL extension when no explicit `format` is given.
         **kwargs: Additional arguments passed to the format-specific loading function:
-            - For "slp" format: No additional arguments.
+            - For "slp" format: See `load_slp` for supported arguments
+              (including `open_videos`, `lazy`, `clean_legacy_points`, and
+              `legacy_hidden`).
             - For "nwb" format: No additional arguments.
             - For "alphatracker" format: No additional arguments.
             - For "leap" format: skeleton (Optional[Skeleton]): Skeleton to use if not
@@ -1986,7 +2002,7 @@ def load_labels_set(
             Supported formats: "slp", "ultralytics"
         open_videos: If `True` (the default), attempt to open video backends.
         **kwargs: Additional format-specific arguments. For SLP files,
-            `clean_legacy_points` (see `load_slp`).
+            `clean_legacy_points` and `legacy_hidden` (see `load_slp`).
 
     Returns:
         A LabelsSet containing the loaded Labels objects.
@@ -2033,7 +2049,8 @@ def load_labels_set(
         return slp.read_labels_set(
             path,
             open_videos=open_videos,
-            clean_legacy_points=kwargs.pop("clean_legacy_points", None),
+            clean_legacy_points=kwargs.pop("clean_legacy_points", True),
+            legacy_hidden=kwargs.pop("legacy_hidden", "absent"),
         )
     elif format == "ultralytics":
         # Extract ultralytics-specific kwargs

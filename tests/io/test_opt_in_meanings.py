@@ -1,10 +1,12 @@
 """Tests for the readings that are opt-in in sleap-io 0.10.
 
 By default, operations keep what sleap-io 0.9 did wherever a newer reading would
-create content only SLP format 3.0 stores, or change what is in a file: Ultralytics
-visibility codes, nodes added by skeleton changes and merges, and the points of
-files older than format 3.0. Each newer reading is an option, and the format 3.0
-defaults (`sio.set_v3_defaults`) turn all of them on.
+create content only SLP format 3.0 stores: Ultralytics visibility codes, nodes
+added by skeleton changes and merges, and upcasting hidden points in files older
+than format 3.0 to unlabeled. Files older than format 3.0 clean stale hidden
+coordinates to `PointState.ABSENT` by default (`clean_legacy_points=True`);
+`clean_legacy_points=False` preserves raw stored legacy points verbatim, and
+`legacy_hidden="unlabeled"` explicitly upcasts legacy hidden points to unlabeled.
 """
 
 from __future__ import annotations
@@ -148,30 +150,64 @@ def test_merge_fills_missing_nodes(unmapped, state):
 
 
 @pytest.mark.parametrize("lazy", [False, True])
-def test_old_files_load_with_their_points_as_stored(
+def test_old_files_clean_points_by_default(tmp_path, slp_legacy_hidden_complete, lazy):
+    """By default, legacy hidden points lose stale coordinates and read as ABSENT."""
+    labels = load_slp(slp_legacy_hidden_complete, lazy=lazy)
+    user, _, pred = labels[0].instances
+    # Hidden user point loses its stale coordinates and stays labeled (ABSENT).
+    assert not user.points["visible"][1]
+    assert user.points["labeled"][1]
+    assert np.isnan(user.points["xy"][1]).all()
+    assert user.point_states[1] == STATES.ABSENT
+    assert user.points["verified"][1]
+    # Visible predicted point with NaN coordinates becomes hidden (ABSENT).
+    assert not pred.points["visible"][1]
+    assert pred.points["labeled"][1]
+    assert np.isnan(pred.points["xy"][1]).all()
+    assert pred.point_states[1] == STATES.ABSENT
+    # numpy() returns NaN for hidden points, as sleap-io 0.9 did.
+    assert np.isnan(user.numpy()[1]).all()
+    # Saving back stays in 2.x layout without warnings (all points stay labeled).
+    out = tmp_path / "resaved_cleaned.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(labels, str(out))
+    with h5py.File(out, "r") as f:
+        assert f["metadata"].attrs["format_id"] < 3.0
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_old_files_preserve_raw_points_with_clean_legacy_points_false(
     tmp_path, slp_legacy_hidden_complete, lazy
 ):
-    """Hidden points keep their coordinates, and states stay as stored."""
+    """`clean_legacy_points=False` keeps raw stored legacy points for round-trips."""
     with h5py.File(slp_legacy_hidden_complete, "r") as f:
         raw_points = f["points"][()]
         raw_pred = f["pred_points"][()]
-    user, _, pred = load_slp(slp_legacy_hidden_complete, lazy=lazy)[0].instances
-    # The hidden user point keeps its coordinates.
-    assert not user.points["visible"][1]
-    np.testing.assert_array_equal(
-        user.points["xy"][1], [raw_points["x"][1], raw_points["y"][1]]
-    )
-    assert user.point_states[1] == STATES.OCCLUDED
-    # The visible predicted point without a location stays visible.
-    assert pred.points["visible"][1] and np.isnan(pred.points["xy"][1]).all()
-    # numpy() masks hidden points, as sleap-io 0.9 did.
-    assert np.isnan(user.numpy()[1]).all()
+    for labels in (
+        load_slp(slp_legacy_hidden_complete, lazy=lazy, clean_legacy_points=False),
+        _load_with_switch(slp_legacy_hidden_complete, lazy, clean_legacy_points=False),
+    ):
+        user, _, pred = labels[0].instances
+        # The hidden user point keeps its stored coordinates.
+        assert not user.points["visible"][1]
+        np.testing.assert_array_equal(
+            user.points["xy"][1], [raw_points["x"][1], raw_points["y"][1]]
+        )
+        assert user.point_states[1] == STATES.OCCLUDED
+        # The visible predicted point without a location stays visible.
+        assert pred.points["visible"][1] and np.isnan(pred.points["xy"][1]).all()
+        # numpy() still masks hidden points, as sleap-io 0.9 did.
+        assert np.isnan(user.numpy()[1]).all()
 
-    # Saved back, the points are what the file stored.
+    # Saved back, the points match what the file stored bit-for-bit.
     out = tmp_path / "resaved.slp"
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        save_slp(load_slp(slp_legacy_hidden_complete, lazy=lazy), str(out))
+        save_slp(
+            load_slp(slp_legacy_hidden_complete, lazy=lazy, clean_legacy_points=False),
+            str(out),
+        )
     with h5py.File(out, "r") as f:
         assert f["metadata"].attrs["format_id"] < 3.0
         for name, raw in (("points", raw_points), ("pred_points", raw_pred)):
@@ -182,45 +218,124 @@ def test_old_files_load_with_their_points_as_stored(
 
 
 @pytest.mark.parametrize("lazy", [False, True])
-def test_old_file_clean_up_is_opt_in(tmp_path, slp_legacy_hidden_complete, lazy):
-    """`clean_legacy_points=True` or the switch cleans up an old file's points."""
-    for labels in (
-        load_slp(slp_legacy_hidden_complete, lazy=lazy, clean_legacy_points=True),
-        _load_with_switch(slp_legacy_hidden_complete, lazy),
-    ):
-        user, _, pred = labels[0].instances
-        assert np.isnan(user.points["xy"][1]).all()
-        assert user.point_states[1] == STATES.ABSENT
-        assert not pred.points["visible"][1]
-    # An explicit `False` wins over the switch.
+def test_legacy_hidden_unlabeled_is_opt_in(tmp_path, slp_legacy_hidden_complete, lazy):
+    """`legacy_hidden="unlabeled"` upcasts legacy hidden points to UNLABELED."""
+    # Even with v3_defaults on, legacy hidden points stay ABSENT unless opted in.
     with sio.v3_defaults():
-        user = load_slp(
-            slp_legacy_hidden_complete, lazy=lazy, clean_legacy_points=False
-        )[0].instances[0]
-    assert user.point_states[1] == STATES.OCCLUDED
-    with pytest.raises(TypeError):
-        load_slp(slp_legacy_hidden_complete, clean_legacy_points="yes")
+        user_v3, _, pred_v3 = load_slp(slp_legacy_hidden_complete, lazy=lazy)[
+            0
+        ].instances
+        assert user_v3.point_states[1] == STATES.ABSENT
+        assert pred_v3.point_states[1] == STATES.ABSENT
+
+    labels = load_slp(slp_legacy_hidden_complete, lazy=lazy, legacy_hidden="unlabeled")
+    user, other, pred = labels[0].instances
+    # Visible points remain VISIBLE and labeled.
+    assert user.point_states[0] == STATES.VISIBLE
+    assert user.points["labeled"][0] and user.points["visible"][0]
+    assert np.isfinite(user.points["xy"][0]).all()
+    assert other.point_states.tolist() == [STATES.VISIBLE, STATES.VISIBLE]
+    # Hidden user point is upcast to UNLABELED with NaN coordinates.
+    assert not user.points["visible"][1]
+    assert not user.points["labeled"][1]
+    assert np.isnan(user.points["xy"][1]).all()
+    assert user.point_states[1] == STATES.UNLABELED
+    # Visible predicted point with NaN coordinates becomes hidden -> UNLABELED.
+    assert not pred.points["visible"][1]
+    assert not pred.points["labeled"][1]
+    assert np.isnan(pred.points["xy"][1]).all()
+    assert pred.point_states[1] == STATES.UNLABELED
+    # Unlabeled points require format 3.0 on save.
+    assert sio.resolve_slp_version(labels, warn=False) == "v3"
+    out = tmp_path / "upcast.slp"
+    save_slp(labels, str(out), slp_version="v3")
+    reloaded = load_slp(str(out), lazy=lazy)
+    assert reloaded[0].instances[0].point_states.tolist() == [
+        STATES.VISIBLE,
+        STATES.UNLABELED,
+    ]
+    assert reloaded[0].instances[2].point_states.tolist() == [
+        STATES.VISIBLE,
+        STATES.UNLABELED,
+    ]
 
 
-def _load_with_switch(path, lazy):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_legacy_point_option_validation(slp_legacy_hidden_complete, lazy):
+    """Invalid `clean_legacy_points` or `legacy_hidden` values raise eagerly."""
+    with pytest.raises(TypeError, match="clean_legacy_points must be a bool or None"):
+        load_slp(slp_legacy_hidden_complete, lazy=lazy, clean_legacy_points="yes")
+    for bad in ("occluded", "nan", None, True):
+        with pytest.raises(ValueError, match="legacy_hidden must be one of"):
+            load_slp(slp_legacy_hidden_complete, lazy=lazy, legacy_hidden=bad)
+    with pytest.raises(ValueError, match="can't be combined"):
+        load_slp(
+            slp_legacy_hidden_complete,
+            lazy=lazy,
+            clean_legacy_points=False,
+            legacy_hidden="unlabeled",
+        )
+
+
+def _load_with_switch(path, lazy, **kwargs):
     with sio.v3_defaults():
-        return load_slp(path, lazy=lazy)
+        return load_slp(path, lazy=lazy, **kwargs)
 
 
-def test_format_3_0_files_are_not_cleaned(tmp_path, slp_legacy_hidden_complete):
-    """The clean-up only touches files older than format 3.0."""
+@pytest.mark.parametrize("lazy", [False, True])
+def test_format_3_0_files_are_not_cleaned_or_upcast(tmp_path, lazy):
+    """Format 3.0 point states (including OCCLUDED and ABSENT) are untouched."""
+    skeleton = Skeleton(["vis", "occ", "abs", "unl"])
+    points = PointsArray.empty(4)
+    points["name"] = skeleton.node_names
+    points["xy"] = [[1.0, 2.0], [3.0, 4.0], [np.nan, np.nan], [np.nan, np.nan]]
+    points["visible"] = [True, False, False, False]
+    points["labeled"] = [True, True, True, False]
+    inst = Instance(points=points, skeleton=skeleton)
+    labels = Labels([LabeledFrame(video=Video("v.mp4"), frame_idx=0, instances=[inst])])
     v3 = tmp_path / "v3.slp"
-    save_slp(load_slp(slp_legacy_hidden_complete), str(v3), slp_version="v3")
-    user = load_slp(str(v3), clean_legacy_points=True)[0].instances[0]
-    assert user.point_states[1] == STATES.OCCLUDED
+    save_slp(labels, str(v3), slp_version="v3")
+
+    expected_states = [
+        STATES.VISIBLE,
+        STATES.OCCLUDED,
+        STATES.ABSENT,
+        STATES.UNLABELED,
+    ]
+    for kwargs in (
+        {},
+        {"clean_legacy_points": True},
+        {"clean_legacy_points": False},
+        {"legacy_hidden": "unlabeled"},
+    ):
+        loaded = load_slp(str(v3), lazy=lazy, **kwargs)[0].instances[0]
+        np.testing.assert_array_equal(loaded.point_states, expected_states)
+        np.testing.assert_array_equal(loaded.points["xy"][1], [3.0, 4.0])
 
 
-def test_remote_style_load_honours_the_option(tmp_path, slp_legacy_hidden_complete):
-    """The option reaches the reader through `load_file` too."""
+def test_load_file_honours_legacy_point_options(tmp_path, slp_legacy_hidden_complete):
+    """`clean_legacy_points` and `legacy_hidden` reach the reader via `load_file`."""
     path = tmp_path / "copy.slp"
     shutil.copy(slp_legacy_hidden_complete, path)
-    user = sio.load_file(str(path), clean_legacy_points=True)[0].instances[0]
-    assert user.point_states[1] == STATES.ABSENT
+    assert sio.load_file(str(path))[0].instances[0].point_states[1] == STATES.ABSENT
+    assert (
+        sio.load_file(str(path), clean_legacy_points=False)[0]
+        .instances[0]
+        .point_states[1]
+        == STATES.OCCLUDED
+    )
+    assert (
+        sio.load_file(str(path), legacy_hidden="unlabeled")[0]
+        .instances[0]
+        .point_states[1]
+        == STATES.UNLABELED
+    )
+    assert (
+        sio.load_file(str(path), lazy=True, legacy_hidden="unlabeled")[0]
+        .instances[0]
+        .point_states[1]
+        == STATES.UNLABELED
+    )
 
 
 # --- The old field name ---------------------------------------------------------------
@@ -279,41 +394,54 @@ def test_default_imports_mark_nothing_verified(tmp_path):
     assert inst.points["verified"][0]
 
 
-def test_load_labels_set_takes_the_clean_up_option(
+def test_load_labels_set_takes_the_legacy_point_options(
     tmp_path, slp_legacy_hidden_complete
 ):
-    """`load_labels_set` passes `clean_legacy_points` to each file."""
+    """`load_labels_set` forwards `clean_legacy_points` and `legacy_hidden`."""
     folder = tmp_path / "set"
     folder.mkdir()
     shutil.copy(slp_legacy_hidden_complete, folder / "train.slp")
-    kept = sio.load_labels_set(str(folder))["train"][0].instances[0]
+    cleaned = sio.load_labels_set(str(folder))["train"][0].instances[0]
+    assert cleaned.point_states[1] == STATES.ABSENT
+    kept = sio.load_labels_set(str(folder), clean_legacy_points=False)["train"][
+        0
+    ].instances[0]
     assert kept.point_states[1] == STATES.OCCLUDED
-    cleaned = sio.load_labels_set(str(folder), clean_legacy_points=True)["train"]
-    assert cleaned[0].instances[0].point_states[1] == STATES.ABSENT
+    upcast = sio.load_labels_set(str(folder), legacy_hidden="unlabeled")["train"][
+        0
+    ].instances[0]
+    assert upcast.point_states[1] == STATES.UNLABELED
+    assert np.isnan(upcast.points["xy"][1]).all()
 
 
-def test_all_hidden_old_instance_is_not_empty_without_the_clean_up(tmp_path):
-    """Hidden points that keep coordinates read as occluded unless cleaned up.
-
-    This is the one difference from sleap-io 0.9 for old files loaded as stored:
-    an instance whose nodes are all hidden with coordinates is not empty.
-    """
+@pytest.mark.parametrize("lazy", [False, True])
+def test_all_hidden_old_instance_is_empty_by_default(tmp_path, lazy):
+    """An all-hidden legacy instance is empty by default and non-empty if uncleaned."""
     skeleton = Skeleton(["a", "b"])
     inst = Instance.from_numpy(np.array([[1.0, 2.0], [3.0, 4.0]]), skeleton=skeleton)
     inst.points["visible"] = False
     labels = Labels([LabeledFrame(video=Video("v.mp4"), frame_idx=0, instances=[inst])])
     path = tmp_path / "old.slp"
     save_slp(labels, str(path), slp_version="v2")
-    assert not load_slp(str(path))[0].instances[0].is_empty
-    assert load_slp(str(path), clean_legacy_points=True)[0].instances[0].is_empty
+    default_inst = load_slp(str(path), lazy=lazy)[0].instances[0]
+    assert default_inst.is_empty
+    assert default_inst.point_states.tolist() == [STATES.ABSENT, STATES.ABSENT]
+    raw_inst = load_slp(str(path), lazy=lazy, clean_legacy_points=False)[0].instances[0]
+    assert not raw_inst.is_empty
+    assert raw_inst.point_states.tolist() == [STATES.OCCLUDED, STATES.OCCLUDED]
+    upcast_inst = load_slp(str(path), lazy=lazy, legacy_hidden="unlabeled")[
+        0
+    ].instances[0]
+    assert upcast_inst.is_empty
+    assert upcast_inst.point_states.tolist() == [STATES.UNLABELED, STATES.UNLABELED]
 
 
 @pytest.mark.parametrize("lazy", [False, True])
 def test_clean_legacy_points_in_memory(tmp_path, slp_legacy_hidden_complete, lazy):
-    """`Labels.clean_legacy_points` matches the load option, only for old files."""
-    labels = load_slp(slp_legacy_hidden_complete, lazy=lazy)
+    """`Labels.clean_legacy_points` matches the load options, only for old files."""
+    labels = load_slp(slp_legacy_hidden_complete, lazy=lazy, clean_legacy_points=False)
     assert labels.source_format_id is not None and labels.source_format_id < 3.0
-    reference = load_slp(slp_legacy_hidden_complete, clean_legacy_points=True)
+    reference = load_slp(slp_legacy_hidden_complete)
     copy = labels.copy()
     split = labels.extract([0])
     assert labels.clean_legacy_points() == 2  # One hidden user point, one pred.
@@ -321,17 +449,34 @@ def test_clean_legacy_points_in_memory(tmp_path, slp_legacy_hidden_complete, laz
     for got, want in zip(labels[0].instances, reference[0].instances):
         np.testing.assert_array_equal(got.point_states, want.point_states)
         np.testing.assert_array_equal(got.points["xy"], want.points["xy"])
+    # Upcasting already-cleaned legacy labels in memory marks hidden points UNLABELED.
+    assert labels.clean_legacy_points(legacy_hidden="unlabeled") == 2
+    assert labels.clean_legacy_points(legacy_hidden="unlabeled") == 0
+    upcast_ref = load_slp(slp_legacy_hidden_complete, legacy_hidden="unlabeled")
+    for got, want in zip(labels[0].instances, upcast_ref[0].instances):
+        np.testing.assert_array_equal(got.point_states, want.point_states)
+        np.testing.assert_array_equal(got.points["xy"], want.points["xy"])
     # The mark follows copies and extracts.
     assert copy.source_format_id == labels.source_format_id
     assert copy.clean_legacy_points() == 2
-    assert split.clean_legacy_points() == 2
+    assert split.clean_legacy_points(legacy_hidden="unlabeled") == 2
+    assert split[0].instances[0].point_states[1] == STATES.UNLABELED
+
+    # Invalid `legacy_hidden` raises even for non-legacy labels.
+    with pytest.raises(ValueError, match="legacy_hidden must be one of"):
+        labels.clean_legacy_points(legacy_hidden="occluded")
 
     # Labels from a format 3.0 file, or built in memory, are left alone.
     v3 = tmp_path / "v3.slp"
-    save_slp(load_slp(slp_legacy_hidden_complete), str(v3), slp_version="v3")
+    save_slp(
+        load_slp(slp_legacy_hidden_complete, clean_legacy_points=False),
+        str(v3),
+        slp_version="v3",
+    )
     from_v3 = load_slp(str(v3), lazy=lazy)
     assert from_v3.source_format_id == 3.0
     assert from_v3.clean_legacy_points() == 0
+    assert from_v3.clean_legacy_points(legacy_hidden="unlabeled") == 0
     assert from_v3[0].instances[0].point_states[1] == STATES.OCCLUDED
     built = Labels(
         [LabeledFrame(video=Video("v.mp4"), frame_idx=0, instances=[_instance()])]
@@ -339,6 +484,7 @@ def test_clean_legacy_points_in_memory(tmp_path, slp_legacy_hidden_complete, laz
     built[0].instances[0].points["visible"][1] = False
     assert built.source_format_id is None
     assert built.clean_legacy_points() == 0
+    assert built.clean_legacy_points(legacy_hidden="unlabeled") == 0
 
 
 def test_source_format_id_follows_saves(tmp_path):
@@ -357,11 +503,17 @@ def test_source_format_id_follows_saves(tmp_path):
     old = load_slp(str(tmp_path / "a.slp"))
     save_slp(old, str(tmp_path / "c.slp"))
     assert old.source_format_id is not None and old.source_format_id < 3.0
-    # Saved in the 2.x layout, an occluded estimate reads back like a stale
-    # position, and the clean-up clears it; format 3.0 keeps it.
-    old = load_slp(str(tmp_path / "a.slp"))
-    assert old.clean_legacy_points() == 1
-    assert load_slp(str(tmp_path / "b.slp")).clean_legacy_points() == 0
+    # Saved in the 2.x layout, an occluded estimate reads back as stale and is
+    # cleaned by default (or in memory when loaded with clean_legacy_points=False);
+    # format 3.0 keeps it.
+    assert load_slp(str(tmp_path / "a.slp"))[0].instances[0].point_states[1] == (
+        STATES.ABSENT
+    )
+    raw_old = load_slp(str(tmp_path / "a.slp"), clean_legacy_points=False)
+    assert raw_old.clean_legacy_points() == 1
+    from_v3 = load_slp(str(tmp_path / "b.slp"))
+    assert from_v3[0].instances[0].point_states[1] == STATES.OCCLUDED
+    assert from_v3.clean_legacy_points() == 0
 
 
 def test_old_file_without_format_id_counts_as_old(tmp_path, slp_legacy_hidden_complete):
@@ -372,4 +524,80 @@ def test_old_file_without_format_id_counts_as_old(tmp_path, slp_legacy_hidden_co
         del f["metadata"].attrs["format_id"]
     labels = load_slp(str(path))
     assert labels.source_format_id == 1.0
-    assert labels.clean_legacy_points() > 0
+    assert labels[0].instances[0].point_states[1] == STATES.ABSENT
+    raw = load_slp(str(path), clean_legacy_points=False)
+    assert raw.source_format_id == 1.0
+    assert raw.clean_legacy_points() > 0
+
+
+def test_slp_module_readers_take_legacy_point_options(
+    tmp_path, slp_legacy_hidden_complete
+):
+    """Direct `slp` module readers forward `clean_legacy_points` and `legacy_hidden`."""
+    from sleap_io.io import slp
+
+    assert (
+        slp.read_labels(slp_legacy_hidden_complete, legacy_hidden="unlabeled")[0]
+        .instances[0]
+        .point_states[1]
+        == STATES.UNLABELED
+    )
+    assert (
+        slp._read_labels_lazy(slp_legacy_hidden_complete, legacy_hidden="unlabeled")[0]
+        .instances[0]
+        .point_states[1]
+        == STATES.UNLABELED
+    )
+    assert (
+        slp.read_labels(slp_legacy_hidden_complete, clean_legacy_points=False)[0]
+        .instances[0]
+        .point_states[1]
+        == STATES.OCCLUDED
+    )
+    assert (
+        slp._read_labels_lazy(slp_legacy_hidden_complete, clean_legacy_points=False)[0]
+        .instances[0]
+        .point_states[1]
+        == STATES.OCCLUDED
+    )
+    folder = tmp_path / "slp_set"
+    folder.mkdir()
+    shutil.copy(slp_legacy_hidden_complete, folder / "split.slp")
+    labels_set = slp.read_labels_set(str(folder), legacy_hidden="unlabeled")
+    assert labels_set["split"][0].instances[0].point_states[1] == STATES.UNLABELED
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_remote_url_load_honours_legacy_point_options(
+    httpserver, slp_legacy_hidden_complete, lazy
+):
+    """URL loads in `load_slp` honour `clean_legacy_points` and `legacy_hidden`."""
+    from pathlib import Path
+
+    raw_bytes = Path(slp_legacy_hidden_complete).read_bytes()
+    httpserver.expect_request("/legacy.slp").respond_with_data(
+        raw_bytes, content_type="application/octet-stream"
+    )
+    url = httpserver.url_for("/legacy.slp")
+
+    default = load_slp(url, open_videos=False, lazy=lazy, stream_mode="download")
+    assert default[0].instances[0].point_states[1] == STATES.ABSENT
+
+    kept = load_slp(
+        url,
+        open_videos=False,
+        lazy=lazy,
+        stream_mode="download",
+        clean_legacy_points=False,
+    )
+    assert kept[0].instances[0].point_states[1] == STATES.OCCLUDED
+
+    upcast = load_slp(
+        url,
+        open_videos=False,
+        lazy=lazy,
+        stream_mode="download",
+        legacy_hidden="unlabeled",
+    )
+    assert upcast[0].instances[0].point_states[1] == STATES.UNLABELED
+    assert np.isnan(upcast[0].instances[0].points["xy"][1]).all()

@@ -77,11 +77,13 @@ Format version history:
             predictions) instead of compound datasets. A missing `labeled` column
             reads as True, and unknown columns are carried through re-saves. The
             optional `required_features` attribute on `/metadata` lists features a
-            reader must understand. Older files load with their points as
-            stored; `clean_legacy_points=True` clears hidden points' (stale)
-            coordinates and hides visible points without coordinates. Saves
-            write the 2.x layout unless the content needs 3.0 or
-            `slp_version="v3"` is given (see `resolve_slp_version`).
+            reader must understand. Older files clean up hidden points' (stale)
+            coordinates and hide visible points without coordinates by default
+            (`clean_legacy_points=True`, keeping them labeled as absent; pass
+            `clean_legacy_points=False` to preserve raw stored points verbatim,
+            or `legacy_hidden="unlabeled"` to upcast legacy hidden points to
+            unlabeled). Saves write the 2.x layout unless the content needs 3.0
+            or `slp_version="v3"` is given (see `resolve_slp_version`).
             `/instances` and `/frames` are groups of
             columns too, without the id columns (the row number is the id):
             `/frames/video` is the index into the videos, `/frames/is_negative`
@@ -112,7 +114,7 @@ from contextvars import ContextVar
 from enum import Enum, IntEnum
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterable, Iterator, NamedTuple
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, NamedTuple
 
 import h5py
 import imageio.v3 as iio
@@ -4833,46 +4835,84 @@ def _read_columns(
     return {name: data[name] for name in (data.dtype.names or ())}, True
 
 
+# How hidden points in SLP files older than 3.0 are read: "absent" keeps them
+# labeled (not visible, NaN coordinates -> PointState.ABSENT), while "unlabeled"
+# upcasts them to not labeled (not visible, NaN coordinates -> PointState.UNLABELED).
+LEGACY_HIDDEN_MODES = ("absent", "unlabeled")
+
 # Whether reading an SLP file older than 3.0 cleans up its points (see
 # `_normalize_points`). Set for the duration of one load by
-# `_legacy_points_cleanup`; `None` defers to the format 3.0 defaults.
+# `_legacy_points_cleanup`; `None` uses the default (`True`).
 _CLEAN_LEGACY_POINTS: ContextVar[bool | None] = ContextVar(
     "_CLEAN_LEGACY_POINTS", default=None
 )
 
+# How hidden points in an SLP file older than 3.0 are read when cleaned up
+# (see `_normalize_points`). Set for the duration of one load by
+# `_legacy_points_cleanup`; defaults to `"absent"`.
+_LEGACY_HIDDEN: ContextVar[str] = ContextVar("_LEGACY_HIDDEN", default="absent")
+
 
 @contextmanager
-def _legacy_points_cleanup(clean: bool | None) -> Iterator[None]:
-    """Choose, within a `with` block, whether old files' points are cleaned up.
+def _legacy_points_cleanup(
+    clean: bool | None = True,
+    legacy_hidden: Literal["absent", "unlabeled"] = "absent",
+) -> Iterator[None]:
+    """Choose, within a `with` block, how old files' points are normalized.
 
     Args:
-        clean: `True` or `False`, or `None` for the default (see
-            `_cleans_legacy_points`).
+        clean: `True` (or `None`, the default) to clean up legacy points, or
+            `False` to keep raw stored legacy coordinates and visibility flags
+            verbatim.
+        legacy_hidden: How hidden points in files older than 3.0 are read:
+            `"absent"` (the default: labeled, not visible, NaN coordinates) or
+            `"unlabeled"` (not labeled, not visible, NaN coordinates).
+
+    Raises:
+        TypeError: If `clean` is not a `bool` or `None`.
+        ValueError: If `legacy_hidden` is not one of `LEGACY_HIDDEN_MODES`, or
+            if `clean=False` is combined with `legacy_hidden="unlabeled"`.
     """
     if clean is not None and not isinstance(clean, bool):
         raise TypeError(f"clean_legacy_points must be a bool or None, got {clean!r}.")
-    token = _CLEAN_LEGACY_POINTS.set(clean)
+    if legacy_hidden not in LEGACY_HIDDEN_MODES:
+        raise ValueError(
+            f"legacy_hidden must be one of {LEGACY_HIDDEN_MODES}, "
+            f"got {legacy_hidden!r}."
+        )
+    if clean is False and legacy_hidden == "unlabeled":
+        raise ValueError(
+            "clean_legacy_points=False can't be combined with "
+            'legacy_hidden="unlabeled".'
+        )
+    clean_token = _CLEAN_LEGACY_POINTS.set(clean)
+    hidden_token = _LEGACY_HIDDEN.set(legacy_hidden)
     try:
         yield
     finally:
-        _CLEAN_LEGACY_POINTS.reset(token)
+        _LEGACY_HIDDEN.reset(hidden_token)
+        _CLEAN_LEGACY_POINTS.reset(clean_token)
 
 
 def _cleans_legacy_points() -> bool:
     """Return whether points of files older than 3.0 are cleaned up on read.
 
     Returns:
-        The value chosen for the load in progress (`clean_legacy_points`), or, if
-        none was chosen, whether the format 3.0 defaults are on
-        (`sleap_io.set_v3_defaults`). Off by default, so an old file loads with
-        its points as stored.
+        The value chosen for the load in progress (`clean_legacy_points`), or
+        `True` by default so hidden points in old files lose their stale
+        coordinates and visible points without coordinates become hidden.
     """
     clean = _CLEAN_LEGACY_POINTS.get()
-    if clean is not None:
-        return clean
-    from sleap_io.io.format_defaults import get_v3_defaults
+    return True if clean is None else clean
 
-    return get_v3_defaults()
+
+def _legacy_hidden_mode() -> str:
+    """Return how hidden points in files older than 3.0 are read.
+
+    Returns:
+        `"absent"` (the default) or `"unlabeled"`.
+    """
+    return _LEGACY_HIDDEN.get()
 
 
 def _normalize_points(
@@ -4889,13 +4929,15 @@ def _normalize_points(
         is_predicted: If `True`, build `RAW_PRED_POINT_DTYPE` records (with
             `score`); otherwise `RAW_POINT_DTYPE` records.
         is_legacy: If `True`, the columns come from a 2.x file: `complete` is
-            read as `verified` and every point is labeled, which changes no point.
-            If the clean-up is on for this load (`clean_legacy_points=True`, or
-            the format 3.0 defaults; see `_cleans_legacy_points`), hidden points
-            also lose their coordinates (SLEAP keeps stale coordinates on hidden
-            nodes) and visible points without coordinates become hidden. It is
-            off by default, so an old file loads and saves back with the same
-            points.
+            read as `verified` and points start as `labeled=True`. By default
+            (`clean_legacy_points=True`; see `_cleans_legacy_points`), hidden
+            points lose their stale coordinates (SLEAP keeps stale coordinates
+            on hidden nodes) and visible points without coordinates become
+            hidden (`PointState.ABSENT`, still `labeled=True`). When
+            `legacy_hidden="unlabeled"` is chosen, those hidden points are
+            upcast to `labeled=False` (`PointState.UNLABELED`). Passing
+            `clean_legacy_points=False` preserves the raw stored legacy
+            coordinates and visibility flags verbatim for lossless round-trips.
         format_id: The file's `format_id`, or `None` if it has none. Files older
             than 1.1 used a coordinate system with the top-left of the first pixel
             at (0, 0), which is shifted here to the current pixel-center convention.
@@ -4942,6 +4984,8 @@ def _normalize_points(
             hidden = ~points["visible"]
             points["x"][hidden] = np.nan
             points["y"][hidden] = np.nan
+            if _legacy_hidden_mode() == "unlabeled":
+                points["labeled"][hidden] = False
         if format_id is not None and format_id < 1.1:
             points["x"] -= 0.5
             points["y"] -= 0.5
@@ -5891,7 +5935,7 @@ def _read_pose_tables(
 
     Each table is read in its own layout (3.0 columns or 2.x compound), so files
     mixing the two read too. 2.x point tables are cleaned up by the normalisers
-    only when asked (see `_normalize_points`), and `/negative_frames` is read
+    by default (see `_normalize_points`), and `/negative_frames` is read
     into `is_negative` for 2.x frame tables. The range
     checks (`_check_pose_tables`) raise for 3.0 tables and warn for 2.x ones.
 
@@ -8748,7 +8792,8 @@ def write_sessions_passthrough(
 def _read_labels_lazy(
     labels_path: str,
     open_videos: bool = True,
-    clean_legacy_points: bool | None = None,
+    clean_legacy_points: bool = True,
+    legacy_hidden: Literal["absent", "unlabeled"] = "absent",
 ) -> Labels:
     """Read SLP file with lazy loading.
 
@@ -8759,16 +8804,21 @@ def _read_labels_lazy(
         labels_path: Path to .slp file.
         open_videos: Whether to open video backends.
         clean_legacy_points: Whether to clean up the points of a file older than
-            3.0: hidden points lose their coordinates and visible points without
-            coordinates become hidden. `None` (the default) cleans up only when the
-            format 3.0 defaults are on (`sleap_io.set_v3_defaults`), so an old file
-            loads with its points as stored.
+            3.0: hidden points lose their stale coordinates and visible points
+            without coordinates become hidden, staying labeled as absent
+            (`PointState.ABSENT`). `True` by default; pass `False` to preserve
+            raw stored legacy points verbatim for lossless round-trips.
+        legacy_hidden: How hidden points in a file older than 3.0 are read:
+            `"absent"` (the default: `labeled=True`, `visible=False`, `xy=NaN`)
+            or `"unlabeled"` (`labeled=False`, `visible=False`, `xy=NaN`).
+            Ignored for format 3.0 files. Cannot be `"unlabeled"` when
+            `clean_legacy_points=False`.
 
     Returns:
         Labels with LazyFrameList for labeled_frames.
     """
     with (
-        _legacy_points_cleanup(clean_legacy_points),
+        _legacy_points_cleanup(clean_legacy_points, legacy_hidden),
         h5py.File(labels_path, "r") as f,
     ):
         return _read_labels_lazy_from_open_file(labels_path, f, open_videos=open_videos)
@@ -11577,7 +11627,8 @@ def merge_label_images(
 def read_labels(
     labels_path: str,
     open_videos: bool = True,
-    clean_legacy_points: bool | None = None,
+    clean_legacy_points: bool = True,
+    legacy_hidden: Literal["absent", "unlabeled"] = "absent",
 ) -> Labels:
     """Read a SLEAP labels file.
 
@@ -11587,20 +11638,26 @@ def read_labels(
             I/O. If `False`, the backend will not be opened (useful for reading metadata
             when the video files are not available).
         clean_legacy_points: Whether to clean up the points of a file older than
-            3.0: hidden points lose their coordinates and visible points without
-            coordinates become hidden. `None` (the default) cleans up only when the
-            format 3.0 defaults are on (`sleap_io.set_v3_defaults`), so an old file
-            loads with its points as stored.
+            3.0: hidden points lose their stale coordinates and visible points
+            without coordinates become hidden, staying labeled as absent
+            (`PointState.ABSENT`). `True` by default; pass `False` to preserve
+            raw stored legacy points verbatim for lossless round-trips.
+        legacy_hidden: How hidden points in a file older than 3.0 are read:
+            `"absent"` (the default: `labeled=True`, `visible=False`, `xy=NaN`)
+            or `"unlabeled"` (`labeled=False`, `visible=False`, `xy=NaN`).
+            Ignored for format 3.0 files. Cannot be `"unlabeled"` when
+            `clean_legacy_points=False`.
 
     Returns:
         The processed `Labels` object.
 
     Raises:
         ValueError: If the file's format is newer than this sleap-io can read (see
-            `SLP_FORMAT_ID_LIMIT`).
+            `SLP_FORMAT_ID_LIMIT`), or if `legacy_hidden` is invalid or combined
+            with `clean_legacy_points=False`.
     """
     with (
-        _legacy_points_cleanup(clean_legacy_points),
+        _legacy_points_cleanup(clean_legacy_points, legacy_hidden),
         h5py.File(labels_path, "r") as f,
     ):
         return _read_labels_from_open_file(labels_path, f, open_videos=open_videos)
@@ -11987,7 +12044,8 @@ def _read_labels_from_open_file(
 def read_labels_set(
     path: str | Path | list[str | Path] | dict[str, str | Path],
     open_videos: bool = True,
-    clean_legacy_points: bool | None = None,
+    clean_legacy_points: bool = True,
+    legacy_hidden: Literal["absent", "unlabeled"] = "absent",
 ) -> "LabelsSet":
     """Load a LabelsSet from multiple SLP files.
 
@@ -11999,7 +12057,9 @@ def read_labels_set(
         open_videos: If `True` (the default), attempt to open the video backend for
             I/O. If `False`, the backend will not be opened.
         clean_legacy_points: Whether to clean up the points of files older than
-            3.0 (see `read_labels`).
+            3.0 (see `read_labels`). Defaults to `True`.
+        legacy_hidden: How hidden points in files older than 3.0 are read:
+            `"absent"` (default) or `"unlabeled"` (see `read_labels`).
 
     Returns:
         A LabelsSet containing the loaded Labels objects.
@@ -12025,6 +12085,7 @@ def read_labels_set(
                 str(file_path),
                 open_videos=open_videos,
                 clean_legacy_points=clean_legacy_points,
+                legacy_hidden=legacy_hidden,
             )
 
     elif isinstance(path, list):
@@ -12037,6 +12098,7 @@ def read_labels_set(
                 str(file_path),
                 open_videos=open_videos,
                 clean_legacy_points=clean_legacy_points,
+                legacy_hidden=legacy_hidden,
             )
 
     else:
@@ -12056,6 +12118,7 @@ def read_labels_set(
                 str(slp_file),
                 open_videos=open_videos,
                 clean_legacy_points=clean_legacy_points,
+                legacy_hidden=legacy_hidden,
             )
 
     return LabelsSet(labels=labels_dict)

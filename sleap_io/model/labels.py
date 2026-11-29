@@ -574,10 +574,10 @@ class Labels:
         """The SLP `format_id` of the file the labels were loaded from or saved to.
 
         `None` for labels built in memory, or loaded from another format. Below
-        3.0, the labels hold the points of an older file as stored, unless they
-        were loaded with `clean_legacy_points=True` or cleaned up since (see
-        `clean_legacy_points`; the value stays below 3.0 after a clean-up). A file
-        older than 3.0 with no `format_id` counts as 1.0.
+        3.0, the labels came from a legacy SLP file (which cleans stale hidden
+        coordinates on load by default unless loaded with
+        `clean_legacy_points=False`; the value stays below 3.0 after a
+        clean-up). A file older than 3.0 with no `format_id` counts as 1.0.
 
         It follows the labels through `copy`, `extract` (and so `split` and
         `make_training_splits`) and `materialize`. `merge` keeps the value of the
@@ -589,39 +589,62 @@ class Labels:
         """
         return getattr(self, "_source_format_id", None)
 
-    def clean_legacy_points(self) -> int:
+    def clean_legacy_points(
+        self, legacy_hidden: Literal["absent", "unlabeled"] = "absent"
+    ) -> int:
         """Clean up the points of labels loaded from an SLP file older than 3.0.
 
         Does in memory what `load_slp(..., clean_legacy_points=True)` does on load:
-        hidden points lose their coordinates (the SLEAP GUI leaves the last
+        hidden points lose their stale coordinates (the SLEAP GUI leaves the last
         position on a node it hides) and visible points without coordinates become
-        hidden. Use it to get sleap-io 0.9's results for `is_empty`,
-        `clean(empty_instances=True)` and the exports, or before training on old
-        files, where a hidden point's stored position is not an estimate.
+        hidden. By default (`legacy_hidden="absent"`), hidden points stay labeled
+        (`PointState.ABSENT`); pass `legacy_hidden="unlabeled"` to upcast hidden
+        points of an older file to unlabeled (`PointState.UNLABELED`).
+
+        Since `load_slp` already cleans legacy points by default, calling this
+        with `legacy_hidden="absent"` on default-loaded labels is a no-op (returns
+        0), while calling it on labels loaded with `clean_legacy_points=False`
+        applies the clean-up in memory.
 
         It does nothing, and returns 0, unless `source_format_id` is below 3.0:
         labels loaded from (or last saved as) format 3.0, and labels built in
         memory, are left as they are, since their hidden points with coordinates
         are occluded estimates.
 
-        Two limits come with the 2.x layout. Labels from an old file that are saved
-        as format 3.0 keep their stale hidden positions, which then read as
-        occluded estimates for good, so clean up first if they are stale. And an
-        occluded estimate saved in the 2.x layout can't be told from a stale
-        position when the file is read back, so this clears it; save as format 3.0
-        to keep occluded estimates.
+        Two limits come with the 2.x layout. Labels from an old file loaded with
+        `clean_legacy_points=False` and saved as format 3.0 keep their stale
+        hidden positions, which then read as occluded estimates for good, so clean
+        up first if they are stale. And an occluded estimate saved in the 2.x
+        layout can't be told from a stale position when the file is read back, so
+        this clears it; save as format 3.0 to keep occluded estimates.
 
         After a `merge`, every instance is cleaned or not by the value of the labels
         merged into (see `source_format_id`).
+
+        Args:
+            legacy_hidden: How hidden points in files older than 3.0 are treated:
+                `"absent"` (default: `labeled=True`, `visible=False`, `xy=NaN`)
+                or `"unlabeled"` (`labeled=False`, `visible=False`, `xy=NaN`).
 
         Returns:
             The number of points changed. For lazily loaded labels the point
             tables are cleaned in place: frames read afterwards are cleaned, and
             frame objects read before keep their old points.
+
+        Raises:
+            ValueError: If `legacy_hidden` is not `"absent"` or `"unlabeled"`.
         """
+        from sleap_io.io.slp import LEGACY_HIDDEN_MODES
+
+        if legacy_hidden not in LEGACY_HIDDEN_MODES:
+            raise ValueError(
+                f"legacy_hidden must be one of {LEGACY_HIDDEN_MODES}, "
+                f"got {legacy_hidden!r}."
+            )
         source = self.source_format_id
         if source is None or source >= 3.0:
             return 0
+        unlabel_hidden = legacy_hidden == "unlabeled"
         changed = 0
         if self.is_lazy:
             store = self._lazy_store
@@ -632,19 +655,35 @@ class Labels:
                 located = ~(np.isnan(rows["x"]) | np.isnan(rows["y"]))
                 visible = rows["visible"].astype(bool) & located
                 stale = ~visible & located
-                changed += int(np.count_nonzero((visible != rows["visible"]) | stale))
+                unlabel = (
+                    (~visible & rows["labeled"].astype(bool))
+                    if unlabel_hidden
+                    else False
+                )
+                changed += int(
+                    np.count_nonzero((visible != rows["visible"]) | stale | unlabel)
+                )
                 rows["visible"] = visible
                 rows["x"][stale] = np.nan
                 rows["y"][stale] = np.nan
+                if unlabel_hidden:
+                    rows["labeled"][~visible] = False
             return changed
         for inst in self.instances:
             points = inst.points
             located = ~np.isnan(points["xy"]).any(axis=1)
             visible = points["visible"].astype(bool) & located
             stale = ~visible & located
-            changed += int(np.count_nonzero((visible != points["visible"]) | stale))
+            unlabel = (
+                (~visible & points["labeled"].astype(bool)) if unlabel_hidden else False
+            )
+            changed += int(
+                np.count_nonzero((visible != points["visible"]) | stale | unlabel)
+            )
             points["visible"] = visible
             points["xy"][stale] = np.nan
+            if unlabel_hidden:
+                points["labeled"][~visible] = False
         return changed
 
     def __attrs_post_init__(self):
