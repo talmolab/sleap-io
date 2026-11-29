@@ -610,7 +610,10 @@ def test_inspect_remote_url_synthesizes_from_lazy_labels_without_materializing(
     tmp_path,
 ):
     labels = sio.load_slp(
-        SLP_DATA_DIR / "legacy_hidden_complete.slp", open_videos=False, lazy=True
+        SLP_DATA_DIR / "legacy_hidden_complete.slp",
+        open_videos=False,
+        lazy=True,
+        clean_legacy_points=False,
     )
     assert labels.is_lazy
 
@@ -852,8 +855,8 @@ def test_inspect_analysis_h5_legacy_and_pose_free(tmp_path):
 
 def test_count_legacy_point_issues_eager_and_lazy():
     path = SLP_DATA_DIR / "legacy_hidden_complete.slp"
-    eager = sio.load_slp(path, open_videos=False, lazy=False)
-    lazy = sio.load_slp(path, open_videos=False, lazy=True)
+    eager = sio.load_slp(path, open_videos=False, lazy=False, clean_legacy_points=False)
+    lazy = sio.load_slp(path, open_videos=False, lazy=True, clean_legacy_points=False)
 
     issues_eager = count_legacy_point_issues(eager)
     issues_lazy = count_legacy_point_issues(lazy)
