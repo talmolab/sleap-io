@@ -13594,3 +13594,762 @@ def test_download_cli_404_reports_error(httpserver, tmp_path):
 
     assert result.exit_code != 0
     assert not out.exists()
+
+
+# ---------------------------------------------------------------------------
+# SLP 3.0 & Analysis HDF5 CLI updates (`show --format`, `--lf`, `fix`,
+# `convert`, `export`, `merge`)
+# ---------------------------------------------------------------------------
+
+
+def _make_rich_v3_slp(path: Path, video_path: str | None = None) -> Labels:
+    """Create an SLP 3.0 file with point states, metadata, modalities, and preview."""
+    from sleap_io.model.bbox import UserBoundingBox
+    from sleap_io.model.camera import Camera, CameraGroup, RecordingSession
+    from sleap_io.model.centroid import UserCentroid
+    from sleap_io.model.label_image import UserLabelImage
+    from sleap_io.model.suggestions import SuggestionFrame
+
+    skeleton = Skeleton(["a", "b", "c", "d"])
+    video = (
+        Video.from_filename(video_path)
+        if video_path is not None
+        else Video(
+            filename="dummy.mp4",
+            backend_metadata={"shape": (10, 64, 64, 3)},
+            open_backend=False,
+        )
+    )
+    inst = Instance.from_numpy(
+        np.array([[10.0, 20.0], [30.0, 40.0], [np.nan, np.nan], [np.nan, np.nan]]),
+        skeleton=skeleton,
+        visible=np.array([True, False, False, False]),
+        labeled=np.array([True, True, True, False]),
+        verified=np.array([True, False, False, False]),
+    )
+    inst.metadata = {"coco_id": 42, "iscrowd": False}
+
+    bbox = UserBoundingBox(
+        x1=5.0,
+        y1=5.0,
+        x2=50.0,
+        y2=50.0,
+        metadata={"tag": "animal"},
+    )
+    centroid = UserCentroid(x=25.0, y=25.0)
+    li = UserLabelImage(data=np.zeros((16, 16), dtype=np.int32))
+
+    lf0 = LabeledFrame(
+        video=video,
+        frame_idx=0,
+        instances=[inst],
+        bboxes=[bbox],
+        centroids=[centroid],
+        label_images=[li],
+        metadata={"source_img": "frame0.png"},
+    )
+    lf1 = LabeledFrame(video=video, frame_idx=1, instances=[], is_negative=True)
+
+    cam = Camera(
+        matrix=np.eye(3),
+        dist=np.zeros(5),
+        size=(64, 64),
+        name="cam0",
+    )
+    session = RecordingSession(camera_group=CameraGroup(cameras=[cam]))
+    session.add_video(video, cam)
+    suggestion = SuggestionFrame(video=video, frame_idx=2)
+
+    labels = Labels(
+        labeled_frames=[lf0, lf1],
+        videos=[video],
+        skeletons=[skeleton],
+        sessions=[session],
+        suggestions=[suggestion],
+    )
+    save_slp(
+        labels,
+        str(path),
+        slp_version="v3",
+        compression="gzip",
+        preview=1 if video_path is not None else False,
+    )
+    return labels
+
+
+def _make_legacy_stale_slp(path: Path) -> None:
+    """Create a 2.x compound SLP file with stale hidden coords and a visible NaN."""
+    skeleton = Skeleton(["a", "b", "c"])
+    video = Video(
+        filename="dummy.mp4",
+        backend_metadata={"shape": (5, 64, 64, 3)},
+        open_backend=False,
+    )
+    inst = Instance.from_numpy(
+        np.array([[10.0, 20.0], [30.0, 40.0], [np.nan, np.nan]]),
+        skeleton=skeleton,
+    )
+    # Point 1: hidden with stale coordinates; Point 2: visible with NaN coords.
+    inst.points["visible"][1] = False
+    inst.points["visible"][2] = True
+    labels = Labels(
+        labeled_frames=[LabeledFrame(video=video, frame_idx=0, instances=[inst])],
+        videos=[video],
+        skeletons=[skeleton],
+    )
+    save_slp(labels, str(path), slp_version="v2")
+
+
+def test_show_header_embedded_detection_ignores_filename_suffix(
+    tmp_path, slp_minimal_pkg
+):
+    """`sio show` detects embedded videos from HDF5 contents, not `.pkg.slp` suffix."""
+    runner = CliRunner()
+
+    # Embedded file renamed to plain .slp still shows Package (embedded: ...)
+    embedded_plain = tmp_path / "embedded_plain.slp"
+    shutil.copyfile(slp_minimal_pkg, embedded_plain)
+
+    res = runner.invoke(cli, ["show", str(embedded_plain), "--no-open-videos"])
+    assert res.exit_code == 0, res.output
+    out = _strip_ansi(res.output)
+    assert "Package (embedded:" in out
+    assert "Format:" in out
+
+    data = _invoke_json(["show", str(embedded_plain), "--json", "--no-open-videos"])
+    assert data["format"] == "labels_package"
+    assert data["slp"]["has_embedded_videos"] is True
+
+    # Non-embedded file named .pkg.slp reports Labels, not Package
+    linked_pkg_name = tmp_path / "not_embedded.pkg.slp"
+    video = Video(filename="missing.mp4", open_backend=False)
+    labels = Labels(videos=[video], skeletons=[Skeleton(["a"])])
+    save_slp(labels, str(linked_pkg_name))
+
+    res2 = runner.invoke(cli, ["show", str(linked_pkg_name), "--no-open-videos"])
+    assert res2.exit_code == 0, res2.output
+    out2 = _strip_ansi(res2.output)
+    assert "Package" not in out2
+    assert "Labels (linked)" in out2
+
+    data2 = _invoke_json(["show", str(linked_pkg_name), "--json", "--no-open-videos"])
+    assert data2["format"] == "labels"
+    assert data2["slp"]["has_embedded_videos"] is False
+
+
+def _plain_text(text: str) -> str:
+    """Strip ANSI codes, Rich box borders, and collapse whitespace for matching."""
+    plain = _strip_ansi(text)
+    plain = re.sub(r"[│╭╮╰╯─]", " ", plain)
+    return " ".join(plain.split())
+
+
+def test_show_header_all_modalities_and_preview_and_format_flag(
+    tmp_path, centered_pair_low_quality_path
+):
+    """`sio show` / `--format` / `--json` report modalities, preview, and tables."""
+    slp_path = tmp_path / "rich_v3.slp"
+    _make_rich_v3_slp(slp_path, video_path=centered_pair_low_quality_path)
+
+    # Inject an unknown top-level entry and an unknown column in /points.
+    with h5py.File(slp_path, "r+") as f:
+        f.create_dataset("future_extra", data=np.array([1, 2]))
+        n_pts = len(f["points/x"])
+        f["points"].create_dataset(
+            "extra_col", data=np.zeros(n_pts, dtype=np.int32), compression="gzip"
+        )
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["show", str(slp_path), "--format", "--no-open-videos"])
+    assert res.exit_code == 0, res.output
+    out = _plain_text(res.output)
+
+    # Header panel: linked + preview, Format, v3 data notice, all modality chips.
+    assert "Labels (linked, 1 preview frame)" in out
+    assert "SLP 3.0" in out
+    assert "v3 data:" in out
+    assert "1 bbox" in out
+    assert "1 centroid" in out
+    assert "1 label image" in out
+    assert "1 session" in out
+    assert "1 negative frame" in out
+    assert "1 suggestion" in out
+    assert "1 preview frame" in out
+
+    # Format details section.
+    assert "Format Details" in out
+    assert "v3_columnar" in out
+    assert "gzip" in out
+    assert "extra_col" in out
+    assert "Point States:" in out
+    assert "visible=1" in out
+    assert "occluded=1" in out
+    assert "absent=1" in out
+    assert "unlabeled=1" in out
+    assert "verified=1" in out
+    assert "Record Metadata:" in out
+    assert "source_img" in out
+    assert "coco_id" in out
+    assert "Preview Frames:" in out
+    assert "Unknown Top-Level HDF5 Entries:" in out
+    assert "future_extra" in out
+
+    # JSON output includes full stats and "slp" inspection block.
+    data = _invoke_json(["show", str(slp_path), "--json", "--no-open-videos"])
+    stats = data["stats"]
+    assert stats["n_bboxes"] == 1
+    assert stats["n_centroids"] == 1
+    assert stats["n_label_images"] == 1
+    assert stats["n_sessions"] == 1
+    assert stats["n_negative_frames"] == 1
+    assert stats["n_suggestions"] == 1
+    assert stats["n_preview_frames"] == 1
+    assert data["slp"]["layout"] == "v3_columnar"
+    assert data["slp"]["compression"] == "gzip"
+    assert "future_extra" in data["slp"]["unknown_toplevel"]
+
+
+def test_show_all_includes_format_details(tmp_path):
+    """`sio show --all` includes the Format Details section."""
+    slp_path = tmp_path / "v3.slp"
+    _make_rich_v3_slp(slp_path)
+    runner = CliRunner()
+    res = runner.invoke(cli, ["show", str(slp_path), "--all", "--no-open-videos"])
+    assert res.exit_code == 0, res.output
+    out = _strip_ansi(res.output)
+    assert "Format Details" in out
+    assert "Skeleton Details" in out
+    assert "Video Details" in out
+
+
+def test_show_legacy_points_header_and_format_diagnostics(tmp_path):
+    """`sio show` reports legacy stale hidden point warning on `< 3.0` files."""
+    slp_path = tmp_path / "legacy.slp"
+    _make_legacy_stale_slp(slp_path)
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["show", str(slp_path), "--format", "--no-open-videos"])
+    assert res.exit_code == 0, res.output
+    out = _strip_ansi(res.output)
+    assert "Legacy:" in out
+    assert "sio fix --clean-legacy-points" in out
+    assert "Legacy Points (< 3.0):" in out
+    assert "SLEAP 1.6 compat:" in out
+
+
+def test_show_lf_rich_states_metadata_and_negative(tmp_path):
+    """`sio show --lf N` shows point states, occluded `*`, metadata, and negative."""
+    slp_path = tmp_path / "rich_lf.slp"
+    _make_rich_v3_slp(slp_path)
+
+    runner = CliRunner()
+    # Frame 0: user instance with visible, occluded, absent, unlabeled + metadata
+    res0 = runner.invoke(cli, ["show", str(slp_path), "--lf", "0", "--no-open-videos"])
+    assert res0.exit_code == 0, res0.output
+    out0 = _strip_ansi(res0.output)
+    assert "Metadata:" in out0
+    assert "source_img='frame0.png'" in out0
+    assert "coco_id=42" in out0
+    assert "visible=1/4" in out0
+    assert "occluded=1" in out0
+    assert "absent=1" in out0
+    assert "unlabeled=1" in out0
+    assert "(30.00, 40.00)*" in out0
+    assert "* = occluded" in out0
+
+    # Frame 1: negative frame
+    res1 = runner.invoke(cli, ["show", str(slp_path), "--lf", "1", "--no-open-videos"])
+    assert res1.exit_code == 0, res1.output
+    out1 = _strip_ansi(res1.output)
+    assert "Negative:  yes" in out1
+
+    # JSON for frame 0
+    data0 = _invoke_json(
+        ["show", str(slp_path), "--json", "--lf", "0", "--no-open-videos"]
+    )
+    lf0 = data0["labeled_frame"]
+    assert lf0["is_negative"] is False
+    assert lf0["metadata"] == {"source_img": "frame0.png"}
+    inst0 = lf0["instances"][0]
+    assert inst0["points"] == [[10.0, 20.0], [None, None], [None, None], [None, None]]
+    assert inst0["points_with_occluded"] == [
+        [10.0, 20.0],
+        [30.0, 40.0],
+        [None, None],
+        [None, None],
+    ]
+    assert inst0["point_states"] == ["visible", "occluded", "absent", "unlabeled"]
+    assert inst0["point_verified"] == [True, False, False, False]
+    assert inst0["n_visible"] == 1
+    assert inst0["n_occluded"] == 1
+    assert inst0["n_absent"] == 1
+    assert inst0["n_unlabeled"] == 1
+    assert inst0["metadata"] == {"coco_id": 42, "iscrowd": False}
+
+    # JSON for frame 1
+    data1 = _invoke_json(
+        ["show", str(slp_path), "--json", "--lf", "1", "--no-open-videos"]
+    )
+    assert data1["labeled_frame"]["is_negative"] is True
+
+
+@pytest.mark.parametrize("mode", ["v4_format_id", "unsupported_feature"])
+def test_show_unreadable_future_slp_graceful(tmp_path, mode):
+    """`sio show` gracefully inspects unreadable future SLP files with exit code 0."""
+    slp_path = tmp_path / f"{mode}.slp"
+    _make_rich_v3_slp(slp_path)
+    with h5py.File(slp_path, "r+") as f:
+        if mode == "v4_format_id":
+            f["metadata"].attrs["format_id"] = 4.0
+        else:
+            f["metadata"].attrs["required_features"] = ["quantum_keypoints"]
+
+    runner = CliRunner()
+    # Text mode exits 0 and shows readable warning panel + format details.
+    res = runner.invoke(cli, ["show", str(slp_path), "--format"])
+    assert res.exit_code == 0, res.output
+    out = _strip_ansi(res.output)
+    assert "Unreadable:" in out
+    assert "Format Details" in out
+    if mode == "v4_format_id":
+        assert "SLP 4.0" in out
+    else:
+        assert "quantum_keypoints" in out
+
+    # JSON mode exits 0 and emits readable=False, error, and slp dict.
+    data = _invoke_json(["show", str(slp_path), "--json"])
+    assert data["readable"] is False
+    assert data["error"]
+    assert data["slp"]["readable"] is False
+    if mode == "v4_format_id":
+        assert data["slp"]["format_id"] == 4.0
+    else:
+        assert "quantum_keypoints" in data["slp"]["unsupported_features"]
+
+
+def test_fix_clean_legacy_points(tmp_path):
+    """`sio fix` reports legacy points, warns on v3 upgrade, and cleans on opt-in."""
+    src = tmp_path / "legacy.slp"
+    _make_legacy_stale_slp(src)
+
+    runner = CliRunner()
+
+    # Dry run without --clean-legacy-points detects issues and warns on v3 upgrade.
+    res_dry = runner.invoke(cli, ["fix", str(src), "--dry-run", "--slp-version", "v3"])
+    assert res_dry.exit_code == 0, res_dry.output
+    out_dry = _strip_ansi(res_dry.output)
+    assert "Legacy Points:" in out_dry
+    assert "1 hidden point(s) with stale coords" in out_dry
+    assert "1 visible point(s) with NaN coords" in out_dry
+    assert "Upgrading to SLP v3 without --clean-legacy-points" in out_dry
+    assert "Clean 2 legacy point(s)" not in out_dry
+
+    # Without --clean-legacy-points, saving as v3 preserves stale hidden coords.
+    out_dirty = tmp_path / "dirty_v3.slp"
+    res_dirty = runner.invoke(
+        cli, ["fix", str(src), "-o", str(out_dirty), "--slp-version", "v3"]
+    )
+    assert res_dirty.exit_code == 0, res_dirty.output
+    dirty_inst = load_slp(str(out_dirty))[0].instances[0]
+    assert np.allclose(dirty_inst.points["xy"][1], [30.0, 40.0])
+
+    # With --clean-legacy-points, stale hidden coords become NaN; visible NaN hidden.
+    out_clean = tmp_path / "clean_v3.slp"
+    res_clean = runner.invoke(
+        cli,
+        [
+            "fix",
+            str(src),
+            "-o",
+            str(out_clean),
+            "--clean-legacy-points",
+            "--slp-version",
+            "v3",
+        ],
+    )
+    assert res_clean.exit_code == 0, res_clean.output
+    assert "Clean 2 legacy point(s)" in _strip_ansi(res_clean.output)
+    clean_inst = load_slp(str(out_clean))[0].instances[0]
+    assert np.all(np.isnan(clean_inst.points["xy"][1]))
+    assert bool(clean_inst.points["visible"][1]) is False
+    assert bool(clean_inst.points["visible"][2]) is False
+
+
+def test_convert_clean_legacy_points(tmp_path, coco_binary_encoded):
+    """`sio convert --clean-legacy-points` cleans SLP < 3.0 and rejects non-SLP."""
+    src = tmp_path / "legacy.slp"
+    _make_legacy_stale_slp(src)
+    out = tmp_path / "clean.slp"
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        [
+            "convert",
+            str(src),
+            "-o",
+            str(out),
+            "--clean-legacy-points",
+            "--slp-version",
+            "v3",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    inst = load_slp(str(out))[0].instances[0]
+    assert np.all(np.isnan(inst.points["xy"][1]))
+    assert bool(inst.points["visible"][2]) is False
+
+    # Rejected on non-SLP input.
+    res_err = runner.invoke(
+        cli,
+        [
+            "convert",
+            f"{coco_binary_encoded}/annotations.json",
+            "--from",
+            "coco",
+            "-o",
+            str(tmp_path / "bad.slp"),
+            "--clean-legacy-points",
+        ],
+    )
+    assert res_err.exit_code != 0
+    assert "--clean-legacy-points is only valid for slp input" in _strip_ansi(
+        res_err.output
+    )
+
+
+def test_convert_coco_keep_metadata(tmp_path, coco_binary_encoded, slp_typical):
+    """`sio convert --keep-metadata/--no-keep-metadata` forwards to COCO loader."""
+    runner = CliRunner()
+    out_keep = tmp_path / "keep.slp"
+    res_keep = runner.invoke(
+        cli,
+        [
+            "convert",
+            f"{coco_binary_encoded}/annotations.json",
+            "--from",
+            "coco",
+            "-o",
+            str(out_keep),
+            "--keep-metadata",
+        ],
+    )
+    assert res_keep.exit_code == 0, res_keep.output
+    kept = load_slp(str(out_keep))
+    assert len(kept[0].metadata) > 0 or len(kept[0].instances[0].metadata) > 0
+
+    out_no = tmp_path / "no_keep.slp"
+    res_no = runner.invoke(
+        cli,
+        [
+            "convert",
+            f"{coco_binary_encoded}/annotations.json",
+            "--from",
+            "coco",
+            "-o",
+            str(out_no),
+            "--no-keep-metadata",
+        ],
+    )
+    assert res_no.exit_code == 0, res_no.output
+    no_kept = load_slp(str(out_no))
+    assert dict(no_kept[0].metadata) == {}
+    assert dict(no_kept[0].instances[0].metadata) == {}
+
+    # Non-COCO input rejects --keep-metadata.
+    res_err = runner.invoke(
+        cli,
+        ["convert", slp_typical, "-o", str(tmp_path / "x.slp"), "--keep-metadata"],
+    )
+    assert res_err.exit_code != 0
+    assert "--keep-metadata" in _strip_ansi(res_err.output)
+
+
+def test_convert_visibility_encoding_output_coco_and_ultralytics(
+    tmp_path, slp_minimal_pkg
+):
+    """`--visibility-encoding` works for COCO and Ultralytics output and validates."""
+    src = tmp_path / "occluded.slp"
+    _make_rich_v3_slp(src)
+
+    runner = CliRunner()
+    # COCO binary output writes visible=1, non-visible=0.
+    coco_bin = tmp_path / "out_bin.json"
+    res_bin = runner.invoke(
+        cli,
+        [
+            "convert",
+            str(src),
+            "-o",
+            str(coco_bin),
+            "--to",
+            "coco",
+            "--visibility-encoding",
+            "binary",
+        ],
+    )
+    assert res_bin.exit_code == 0, res_bin.output
+    kps_bin = json.loads(coco_bin.read_text())["annotations"][0]["keypoints"]
+    assert kps_bin[2::3] == [1, 0, 0, 0]
+
+    # COCO ternary output writes visible=2, occluded=1, absent/unlabeled=0.
+    coco_tern = tmp_path / "out_tern.json"
+    res_tern = runner.invoke(
+        cli,
+        [
+            "convert",
+            str(src),
+            "-o",
+            str(coco_tern),
+            "--to",
+            "coco",
+            "--visibility-encoding",
+            "ternary",
+        ],
+    )
+    assert res_tern.exit_code == 0, res_tern.output
+    kps_tern = json.loads(coco_tern.read_text())["annotations"][0]["keypoints"]
+    assert kps_tern[2::3] == [2, 1, 0, 0]
+
+    # Output-only rejects "auto" and "legacy".
+    for bad in ("auto", "legacy"):
+        res_bad = runner.invoke(
+            cli,
+            [
+                "convert",
+                str(src),
+                "-o",
+                str(tmp_path / f"bad_{bad}.json"),
+                "--to",
+                "coco",
+                "--visibility-encoding",
+                bad,
+            ],
+        )
+        assert res_bad.exit_code != 0
+        assert "use 'ternary' or 'binary'" in _plain_text(res_bad.output)
+
+    # Ultralytics binary output succeeds.
+    yolo_dir = tmp_path / "yolo_bin"
+    res_yolo = runner.invoke(
+        cli,
+        [
+            "convert",
+            slp_minimal_pkg,
+            "-o",
+            str(yolo_dir),
+            "--to",
+            "ultralytics",
+            "--visibility-encoding",
+            "binary",
+        ],
+    )
+    assert res_yolo.exit_code == 0, res_yolo.output
+    assert (yolo_dir / "data.yaml").exists()
+
+
+@pytest.mark.parametrize("unmapped", ["absent", "unlabeled"])
+def test_merge_unmapped_option(tmp_path, unmapped):
+    """`sio merge --unmapped` fills missing nodes of partial skeletons as requested."""
+    video = Video(filename="video.mp4", open_backend=False)
+    sk_full = Skeleton(["a", "b", "c"])
+    sk_sub = Skeleton(["a", "b"])
+
+    base = Labels(
+        [
+            LabeledFrame(
+                video=video,
+                frame_idx=0,
+                instances=[
+                    Instance.from_numpy(
+                        np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+                        skeleton=sk_full,
+                    )
+                ],
+            )
+        ]
+    )
+    incoming = Labels(
+        [
+            LabeledFrame(
+                video=video,
+                frame_idx=1,
+                instances=[
+                    Instance.from_numpy(
+                        np.array([[10.0, 20.0], [30.0, 40.0]]), skeleton=sk_sub
+                    )
+                ],
+            )
+        ]
+    )
+
+    p1 = tmp_path / "base.slp"
+    p2 = tmp_path / "incoming.slp"
+    out = tmp_path / f"merged_{unmapped}.slp"
+    save_slp(base, str(p1))
+    save_slp(incoming, str(p2))
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        [
+            "merge",
+            str(p1),
+            str(p2),
+            "-o",
+            str(out),
+            "--skeleton",
+            "overlap",
+            "--unmapped",
+            unmapped,
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    merged = load_slp(str(out))
+    # Frame 1 came from `incoming` and was missing node "c" (index 2).
+    inst1 = merged.find(merged.videos[0], frame_idx=1)[0].instances[0]
+    expected_labeled = unmapped == "absent"
+    assert bool(inst1.points["labeled"][2]) is expected_labeled
+    assert bool(inst1.points["visible"][2]) is False
+
+
+def test_convert_rejects_new_slp_only_options_for_non_slp(tmp_path, slp_typical):
+    """New SLP/analysis_h5-only options validate the resolved output format."""
+    runner = CliRunner()
+    for args, expected in [
+        (["--preview", "1"], "--preview is only valid for SLP output"),
+        (["--preserve-unknown"], "--preserve-unknown is only valid for SLP output"),
+        (
+            ["--save-embedding-vectors"],
+            "--save-embedding-vectors is only valid for SLP and analysis_h5",
+        ),
+        (
+            ["--include-occluded"],
+            "--include-occluded is only valid for analysis_h5 output",
+        ),
+    ]:
+        res = runner.invoke(
+            cli, ["convert", slp_typical, "-o", str(tmp_path / "out.csv"), *args]
+        )
+        assert res.exit_code != 0
+        assert expected in _strip_ansi(res.output)
+
+
+def test_show_and_convert_and_export_analysis_h5_v3_features(tmp_path):
+    """End-to-end tests for Analysis HDF5 with `show`, `convert`, and `export`."""
+    skeleton = Skeleton(["a", "b", "c"])
+    video = Video(
+        filename="dummy.mp4",
+        backend_metadata={"shape": (10, 64, 64, 3)},
+        open_backend=False,
+    )
+    track = Track("mouse1")
+    frames = []
+    for fidx in (0, 2, 5):
+        inst = PredictedInstance.from_numpy(
+            np.array([[10.0 + fidx, 20.0], [30.0, 40.0], [np.nan, np.nan]]),
+            skeleton=skeleton,
+            track=track,
+            point_scores=np.array([0.9, 0.8, np.nan]),
+            score=0.95,
+        )
+        inst.points["visible"][1] = False  # occluded with coords
+        inst.points["labeled"][2] = False  # unlabeled
+        inst.identity_embedding = Embedding(
+            vector=np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        )
+        frames.append(LabeledFrame(video=video, frame_idx=fidx, instances=[inst]))
+    labels = Labels(labeled_frames=frames, videos=[video], skeletons=[skeleton])
+
+    src = tmp_path / "src.slp"
+    save_slp(labels, str(src), slp_version="v3", save_embedding_vectors=True)
+
+    runner = CliRunner()
+
+    # 1. `sio export` to HDF5 with --include-occluded, --save-embedding-vectors,
+    # --start, --end, --no-scores.
+    exp_h5 = tmp_path / "exported.h5"
+    res_exp = runner.invoke(
+        cli,
+        [
+            "export",
+            str(src),
+            "-o",
+            str(exp_h5),
+            "--h5-dim-order",
+            "standard",
+            "--start",
+            "2",
+            "--end",
+            "6",
+            "--no-scores",
+            "--include-occluded",
+            "--save-embedding-vectors",
+        ],
+    )
+    assert res_exp.exit_code == 0, res_exp.output
+    with h5py.File(exp_h5, "r") as f:
+        assert bool(f["tracks"].attrs["include_occluded"]) is True
+        assert f["tracks"].shape[0] == 4  # frames 2..5
+        assert int(f["first_frame"][()]) == 2
+        assert "point_scores" not in f
+        assert "instance_scores" not in f
+        assert "embeddings" in f
+        # Frame 2 (index 0 in slice), track 0, node 1 (occluded) retains coords!
+        assert np.allclose(f["tracks"][0, 0, 1, :], [30.0, 40.0])
+        assert str(src) in f["labels_path"][()].decode("utf-8")
+
+    # `sio export` rejects HDF5-only flags when exporting CSV.
+    for flag in ("--include-occluded", "--save-embedding-vectors"):
+        res_csv_err = runner.invoke(
+            cli, ["export", str(src), "-o", str(tmp_path / "bad.csv"), flag]
+        )
+        assert res_csv_err.exit_code != 0
+        assert "only supported for HDF5" in _strip_ansi(res_csv_err.output)
+
+    # 2. `sio convert` SLP -> analysis_h5 (.hdf5) with --include-occluded &
+    # --save-embedding-vectors, then auto-detected analysis_h5 -> SLP!
+    conv_h5 = tmp_path / "converted.hdf5"
+    res_c1 = runner.invoke(
+        cli,
+        [
+            "convert",
+            str(src),
+            "-o",
+            str(conv_h5),
+            "--include-occluded",
+            "--save-embedding-vectors",
+        ],
+    )
+    assert res_c1.exit_code == 0, res_c1.output
+    assert _infer_input_format(conv_h5) == "analysis_h5"
+
+    # Auto-detect analysis_h5 input without --from!
+    roundtrip_slp = tmp_path / "roundtrip.slp"
+    res_c2 = runner.invoke(cli, ["convert", str(conv_h5), "-o", str(roundtrip_slp)])
+    assert res_c2.exit_code == 0, res_c2.output
+    assert "analysis_h5 -> slp" in _strip_ansi(res_c2.output)
+
+    # 3. `sio show` & `--format` & `--json` on Analysis HDF5 (.h5 and .hdf5).
+    for h5_path in (exp_h5, conv_h5):
+        res_show = runner.invoke(
+            cli, ["show", str(h5_path), "--format", "--no-open-videos"]
+        )
+        assert res_show.exit_code == 0, res_show.output
+        out = _strip_ansi(res_show.output)
+        assert "Analysis HDF5" in out
+        assert "Format Details" in out
+        assert "Include occluded: yes" in out
+
+        jdata = _invoke_json(["show", str(h5_path), "--json", "--no-open-videos"])
+        assert "analysis_h5" in jdata
+        assert jdata["analysis_h5"]["include_occluded"] is True
+        assert "embeddings" in jdata["analysis_h5"]["modalities"]
+
+
+def test_infer_input_format_jabs_h5(tmp_path):
+    """`_infer_input_format` detects JABS HDF5 files by `/poseest` group."""
+    jabs_path = tmp_path / "jabs_sample.h5"
+    with h5py.File(jabs_path, "w") as f:
+        f.create_group("poseest")
+    assert _infer_input_format(jabs_path) == "jabs"

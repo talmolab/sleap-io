@@ -535,3 +535,111 @@ def test_bad_image_quality_is_refused_before_work(tmp_path):
     assert result.exit_code != 0
     assert "--image-quality" in _plain(result.output)
     assert not (tmp_path / "o.slp").exists()
+
+
+def test_slp_save_options_include_preview_embeddings_and_preserve_unknown():
+    """Shared save options include preview, save_embedding_vectors, preserve_unknown."""
+    for name in ("preview", "save_embedding_vectors", "preserve_unknown"):
+        assert name in SLP_SAVE_OPTION_NAMES
+
+
+@pytest.mark.parametrize("bad_preview", ["bogus", "-1", "1.5", ""])
+def test_bad_preview_option_is_refused_before_work(tmp_path, bad_preview):
+    """Invalid `--preview` values fail eagerly before anything is written."""
+    src = tmp_path / "labels.slp"
+    save_slp(_labels(), str(src))
+    out = tmp_path / "out.slp"
+    result = CliRunner().invoke(
+        cli, ["convert", str(src), "-o", str(out), "--preview", bad_preview]
+    )
+    assert result.exit_code != 0
+    assert "--preview" in _plain(result.output)
+    assert not out.exists()
+
+
+def test_preview_option_captures_and_omits_previews(
+    tmp_path, centered_pair_low_quality_path
+):
+    """`--preview 1` captures `/preview` from external video; `--preview none` omits."""
+    skeleton = Skeleton(["a", "b"])
+    video = Video.from_filename(centered_pair_low_quality_path)
+    inst = Instance.from_numpy(
+        np.array([[10.0, 20.0], [30.0, 40.0]]), skeleton=skeleton
+    )
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=[inst])])
+
+    src = tmp_path / "src.slp"
+    save_slp(labels, str(src), preview=False)
+    with h5py.File(src, "r") as f:
+        assert "preview" not in f
+
+    # `convert` normally loads with open_videos=False, so `--preview 1` must
+    # open the external video to capture the preview frame.
+    out_with = tmp_path / "with_preview.slp"
+    result = CliRunner().invoke(
+        cli, ["convert", str(src), "-o", str(out_with), "--preview", "1"]
+    )
+    assert result.exit_code == 0, result.output
+    with h5py.File(out_with, "r") as f:
+        assert "preview" in f
+
+    # `--preview none` strips/omits the preview even when the input had one.
+    out_without = tmp_path / "without_preview.slp"
+    result = CliRunner().invoke(
+        cli, ["convert", str(out_with), "-o", str(out_without), "--preview", "none"]
+    )
+    assert result.exit_code == 0, result.output
+    with h5py.File(out_without, "r") as f:
+        assert "preview" not in f
+
+    # `fix --preview true` also opens external videos and captures a preview.
+    out_fix = tmp_path / "fixed_preview.slp"
+    result = CliRunner().invoke(
+        cli, ["fix", str(src), "-o", str(out_fix), "--preview", "true"]
+    )
+    assert result.exit_code == 0, result.output
+    with h5py.File(out_fix, "r") as f:
+        assert "preview" in f
+
+
+def test_preserve_unknown_and_save_embedding_vectors(tmp_path):
+    """`--preserve-unknown` and `--save-embedding-vectors` reach `save_slp`."""
+    from sleap_io.model.embedding import Embedding
+
+    labels = _labels(1)
+    labels[0].instances[0].identity_embedding = Embedding(
+        vector=np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    )
+    src = tmp_path / "src.slp"
+    save_slp(labels, str(src), save_embedding_vectors=True)
+
+    # Inject an unknown top-level dataset into the source SLP file.
+    with h5py.File(src, "r+") as f:
+        f.create_dataset("custom_future_group", data=np.array([7, 8, 9]))
+
+    # Default convert drops unknown top-level entries and embedding vectors.
+    out_default = tmp_path / "default.slp"
+    res = CliRunner().invoke(cli, ["convert", str(src), "-o", str(out_default)])
+    assert res.exit_code == 0, res.output
+    with h5py.File(out_default, "r") as f:
+        assert "custom_future_group" not in f
+        assert "embeddings" not in f
+
+    # Passing both flags preserves unknown top-level data and writes /embeddings.
+    out_keep = tmp_path / "keep.slp"
+    res = CliRunner().invoke(
+        cli,
+        [
+            "convert",
+            str(src),
+            "-o",
+            str(out_keep),
+            "--preserve-unknown",
+            "--save-embedding-vectors",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    with h5py.File(out_keep, "r") as f:
+        assert "custom_future_group" in f
+        np.testing.assert_array_equal(f["custom_future_group"][()], [7, 8, 9])
+        assert "embeddings" in f
