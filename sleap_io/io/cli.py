@@ -36,7 +36,7 @@ from sleap_io.io import main as io_main
 from sleap_io.io._remote import _is_url, _mask_url_credentials_deep, _redact_url
 from sleap_io.io.video_reading import HDF5Video
 from sleap_io.model.event import PredictedEvent
-from sleap_io.model.instance import Instance, PredictedInstance, Track
+from sleap_io.model.instance import Instance, PointState, PredictedInstance, Track
 from sleap_io.model.labels import Labels
 from sleap_io.model.skeleton import Skeleton
 from sleap_io.model.video import Video
@@ -142,6 +142,7 @@ INPUT_FORMATS = [
     "labelstudio",
     "alphatracker",
     "jabs",
+    "analysis_h5",
     "dlc",
     "dlc_project",
     "csv",
@@ -161,7 +162,7 @@ OUTPUT_FORMATS = [
 ]
 
 # Extensions that require explicit --from format
-AMBIGUOUS_EXTENSIONS = {".json", ".h5"}
+AMBIGUOUS_EXTENSIONS = {".json", ".h5", ".hdf5"}
 
 # Extension to format mapping for unambiguous detection
 EXTENSION_TO_FORMAT = {
@@ -867,14 +868,125 @@ def _get_skeleton_python_code(sk: Skeleton) -> list[str]:
     return lines
 
 
-def _print_header(path: Path, labels: Labels) -> None:
-    """Print file header panel with basic stats."""
+_POINT_STATE_NAMES: dict[int, str] = {
+    int(PointState.UNLABELED): "unlabeled",
+    int(PointState.OCCLUDED): "occluded",
+    int(PointState.VISIBLE): "visible",
+    int(PointState.ABSENT): "absent",
+}
+
+
+def _has_embedded_videos(labels: Labels | None, slp_info: Any = None) -> bool:
+    """Return True if the file actually has embedded videos."""
+    if slp_info is not None and slp_info.has_embedded_videos:
+        return True
+    if labels is not None:
+        return any(_is_embedded(v) for v in labels.videos)
+    return False
+
+
+def _get_embedded_image_formats(
+    labels: Labels | None, slp_info: Any = None
+) -> list[str]:
+    """Return unique sorted embedded image format names (e.g. ``['png']``)."""
+    if slp_info is not None and slp_info.embedded_image_formats:
+        return list(slp_info.embedded_image_formats)
+    if labels is None:
+        return []
+    fmts: set[str] = set()
+    for v in labels.videos:
+        if isinstance(v.backend, HDF5Video) and v.backend.has_embedded_images:
+            if v.backend.image_format:
+                fmts.add(str(v.backend.image_format))
+    return sorted(fmts)
+
+
+def _count_negative_frames(labels: Labels) -> int:
+    """Count negative frames without forcing lazy materialization."""
+    if labels.is_lazy:
+        store = labels._lazy_store
+        if (
+            store.frames_data is not None
+            and len(store.frames_data) > 0
+            and store.frames_data.dtype.names
+            and "is_negative" in store.frames_data.dtype.names
+        ):
+            return int(np.count_nonzero(store.frames_data["is_negative"]))
+        return 0
+    return sum(1 for lf in labels.labeled_frames if lf.is_negative)
+
+
+def _count_preview_frames(labels: Labels, slp_info: Any = None) -> int:
+    """Return the number of preview frames stored in the file or labels."""
+    if slp_info is not None and slp_info.preview is not None:
+        return int(slp_info.preview.get("count", 0))
+    return len(labels.preview_frames)
+
+
+def _format_file_type(
+    labels: Labels | None, slp_info: Any = None, h5_info: Any = None
+) -> str:
+    """Build a human-readable ``Type:`` label from actual embedded/preview state."""
+    is_embedded = _has_embedded_videos(labels, slp_info=slp_info)
+    if slp_info is not None and slp_info.preview is not None:
+        n_preview = int(slp_info.preview.get("count", 0))
+    elif labels is not None:
+        n_preview = len(labels.preview_frames)
+    else:
+        n_preview = 0
+
+    if is_embedded:
+        fmts = _get_embedded_image_formats(labels, slp_info=slp_info)
+        parts = [
+            f"embedded: {', '.join(f.upper() for f in fmts)}" if fmts else "embedded"
+        ]
+        if n_preview > 0:
+            parts.append(f"{n_preview} preview frame{'s' if n_preview != 1 else ''}")
+        return f"Package ({', '.join(parts)})"
+
+    if h5_info is not None:
+        return "Labels (Analysis HDF5)"
+
+    if n_preview > 0:
+        return (
+            f"Labels (linked, {n_preview} preview frame{'s' if n_preview != 1 else ''})"
+        )
+
+    if slp_info is not None and labels is not None and len(labels.videos) > 0:
+        return "Labels (linked)"
+
+    return "Labels"
+
+
+def _format_legacy_points_summary(legacy_points: dict[str, int]) -> str:
+    """Format a concise summary of legacy point issues."""
+    stale = legacy_points.get("stale_hidden_coords", 0)
+    vis_nan = legacy_points.get("visible_nan", 0)
+    parts = []
+    if stale > 0:
+        parts.append(
+            f"{stale} hidden point{'s' if stale != 1 else ''} with stale coords"
+        )
+    if vis_nan > 0:
+        parts.append(
+            f"{vis_nan} visible point{'s' if vis_nan != 1 else ''} with NaN coords"
+        )
+    return ", ".join(parts)
+
+
+def _print_header(
+    path: Path,
+    labels: Labels,
+    *,
+    slp_info: Any = None,
+    h5_info: Any = None,
+) -> None:
+    """Print file header panel with basic stats and format/state info."""
     # Calculate file size
     file_size = path.stat().st_size if path.exists() else 0
 
-    # Determine file type
-    is_pkg = ".pkg.slp" in path.name.lower()
-    file_type = "Package (embedded)" if is_pkg else "Labels"
+    # Determine file type from actual embedded/preview state
+    file_type = _format_file_type(labels, slp_info=slp_info, h5_info=h5_info)
 
     # Count instances using fast stats (works for both eager and lazy)
     n_user_inst = labels.n_user_instances
@@ -890,8 +1002,30 @@ def _print_header(path: Path, labels: Labels) -> None:
         f"[dim]{path.parent}[/]",
         "",
         f"[dim]Type:[/]     {file_type}",
-        f"[dim]Size:[/]     {_format_file_size(file_size)}",
     ]
+    if slp_info is not None:
+        header_lines.append(f"[dim]Format:[/]   {slp_info.format_label()}")
+    elif h5_info is not None:
+        header_lines.append(f"[dim]Format:[/]   {h5_info.format_label()}")
+    header_lines.append(f"[dim]Size:[/]     {_format_file_size(file_size)}")
+
+    # Concise SLP state notices when relevant
+    if slp_info is not None:
+        if slp_info.v3_reasons:
+            header_lines.append(f"[dim]v3 data:[/]  {'; '.join(slp_info.v3_reasons)}")
+        if (
+            slp_info.legacy_points
+            and slp_info.legacy_points.get("total_affected", 0) > 0
+        ):
+            summary = _format_legacy_points_summary(slp_info.legacy_points)
+            header_lines.append(
+                f"[yellow]Legacy:[/]   {summary} "
+                "(run sio fix --clean-legacy-points before v3)"
+            )
+        if slp_info.required_features:
+            header_lines.append(
+                f"[dim]Requires:[/] {', '.join(slp_info.required_features)}"
+            )
 
     # Stats row - videos and frames
     stats_parts = [
@@ -935,11 +1069,26 @@ def _print_header(path: Path, labels: Labels) -> None:
             f"{'categories' if n_categories != 1 else 'category'}"
         )
 
-    # Segmentation masks and ROIs - only shown when present to avoid cluttering
-    # pose-only files.
+    # Additional modalities - only shown when present to keep pose-only files clean.
+    n_bboxes = len(labels.bboxes)
+    if n_bboxes > 0:
+        stats_parts.append(f"[bold]{n_bboxes}[/] bbox{'es' if n_bboxes != 1 else ''}")
+
+    n_centroids = len(labels.centroids)
+    if n_centroids > 0:
+        stats_parts.append(
+            f"[bold]{n_centroids}[/] centroid{'s' if n_centroids != 1 else ''}"
+        )
+
     n_masks = len(labels.masks)
     if n_masks > 0:
         stats_parts.append(f"[bold]{n_masks}[/] mask{'s' if n_masks != 1 else ''}")
+
+    n_label_images = len(labels.label_images)
+    if n_label_images > 0:
+        stats_parts.append(
+            f"[bold]{n_label_images}[/] label image{'s' if n_label_images != 1 else ''}"
+        )
 
     n_rois = len(labels.rois)
     if n_rois > 0:
@@ -949,6 +1098,32 @@ def _print_header(path: Path, labels: Labels) -> None:
     n_events = len(labels.events)
     if n_events > 0:
         stats_parts.append(f"[bold]{n_events}[/] event{'s' if n_events != 1 else ''}")
+
+    n_sessions = len(labels.sessions)
+    if n_sessions > 0:
+        stats_parts.append(
+            f"[bold]{n_sessions}[/] session{'s' if n_sessions != 1 else ''}"
+        )
+
+    n_negative_frames = _count_negative_frames(labels)
+    if n_negative_frames > 0:
+        stats_parts.append(
+            f"[bold]{n_negative_frames}[/] negative "
+            f"frame{'s' if n_negative_frames != 1 else ''}"
+        )
+
+    n_suggestions = len(labels.suggestions)
+    if n_suggestions > 0:
+        stats_parts.append(
+            f"[bold]{n_suggestions}[/] suggestion{'s' if n_suggestions != 1 else ''}"
+        )
+
+    n_preview_frames = _count_preview_frames(labels, slp_info=slp_info)
+    if n_preview_frames > 0:
+        stats_parts.append(
+            f"[bold]{n_preview_frames}[/] preview "
+            f"frame{'s' if n_preview_frames != 1 else ''}"
+        )
 
     header_lines.append("")
     header_lines.append(" | ".join(stats_parts))
@@ -960,12 +1135,261 @@ def _print_header(path: Path, labels: Labels) -> None:
             title_align="left",
             border_style="cyan",
             box=box.ROUNDED,
-        )
+        ),
+        soft_wrap=False,
     )
 
     # Show full path below panel to avoid truncation
     full_path = path.resolve()
     console.print(f"  [dim]Full:[/] {full_path}")
+
+
+def _print_slp_format_details(slp_info: Any) -> None:
+    """Print detailed SLP format, layout, tables, point states, and metadata."""
+    console.print()
+    if slp_info.format_id is not None:
+        ver_str = f"{slp_info.format_id}"
+    elif slp_info.effective_format_id is not None:
+        ver_str = f"{slp_info.effective_format_id} (inferred)"
+    else:
+        ver_str = "unknown"
+
+    console.print(f"  [dim]Format Version:[/]  {ver_str}")
+    console.print(f"  [dim]Layout:[/]          {slp_info.layout}")
+    compat_str = (
+        "[green]yes[/]"
+        if slp_info.sleap_16_compatible
+        else "[yellow]no[/] (requires sleap-io >= 0.10)"
+    )
+    console.print(f"  [dim]SLEAP 1.6 compat:[/] {compat_str}")
+    if slp_info.readable:
+        console.print(f"  [dim]Default re-save:[/] auto -> {slp_info.resave_layout}")
+    else:
+        console.print(
+            f"  [dim]Readable:[/]        [red]no[/] ({slp_info.unreadable_reason})"
+        )
+    console.print(f"  [dim]Compression:[/]     {slp_info.compression}")
+
+    if slp_info.required_features:
+        console.print(
+            f"  [dim]Required:[/]        {', '.join(slp_info.required_features)}"
+        )
+    if slp_info.unsupported_features:
+        console.print(
+            f"  [red]Unsupported:[/]     {', '.join(slp_info.unsupported_features)}"
+        )
+    if slp_info.v3_reasons:
+        console.print(f"  [dim]v3 content:[/]      {'; '.join(slp_info.v3_reasons)}")
+
+    # Per-table breakdown
+    if slp_info.tables:
+        console.print()
+        console.print("[dim]Tables:[/]")
+        table = Table(
+            box=box.SIMPLE, show_header=True, header_style="dim", padding=(0, 1)
+        )
+        table.add_column("Table", style="cyan")
+        table.add_column("Layout")
+        table.add_column("Rows", justify="right")
+        table.add_column("Compression")
+        table.add_column("Notes / Unknown cols", style="dim")
+
+        for t in slp_info.tables:
+            notes = (
+                f"unknown cols: {', '.join(t.unknown_columns)}"
+                if t.unknown_columns
+                else ""
+            )
+            table.add_row(
+                t.name,
+                t.layout,
+                str(t.rows),
+                t.compression or "none",
+                notes,
+            )
+        console.print(table)
+
+    # Point states summary
+    ps = slp_info.point_states
+    if ps and ps.get("total", 0) > 0:
+        console.print()
+        console.print("[dim]Point States:[/]")
+        console.print(
+            f"  visible={ps.get('visible', 0)}, "
+            f"occluded={ps.get('occluded', 0)}, "
+            f"absent={ps.get('absent', 0)}, "
+            f"unlabeled={ps.get('unlabeled', 0)}, "
+            f"verified={ps.get('verified', 0)} "
+            f"(total={ps.get('total', 0)})"
+        )
+
+    # Legacy point diagnostics (for format < 3.0)
+    if slp_info.legacy_points is not None:
+        lp = slp_info.legacy_points
+        console.print()
+        if lp.get("total_affected", 0) > 0:
+            summary = _format_legacy_points_summary(lp)
+            console.print(f"[yellow]Legacy Points (< 3.0):[/] {summary}")
+            console.print(
+                "  [dim]Tip: run 'sio fix --clean-legacy-points' before "
+                "upgrading to v3.[/]"
+            )
+        else:
+            console.print(
+                "[green]Legacy Points (< 3.0):[/] clean "
+                "(no stale hidden coords or visible NaNs)"
+            )
+
+    # Record metadata keys & types
+    if slp_info.record_metadata and any(slp_info.record_metadata.values()):
+        console.print()
+        console.print("[dim]Record Metadata:[/]")
+        for table_name, cols in slp_info.record_metadata.items():
+            if cols:
+                col_str = ", ".join(f"{k} ({v})" for k, v in cols.items())
+                console.print(f"  {table_name}: {col_str}")
+
+    # /preview frame specs
+    if slp_info.preview is not None:
+        prev = slp_info.preview
+        count = prev.get("count", 0)
+        total_bytes = prev.get("total_bytes", 0)
+        fmt_ver = prev.get("format_version")
+        ver_suffix = f", format v{fmt_ver}" if fmt_ver is not None else ""
+        console.print()
+        console.print(
+            f"[dim]Preview Frames:[/] {count} frame{'s' if count != 1 else ''}, "
+            f"{_format_file_size(total_bytes)}{ver_suffix}"
+        )
+        for fr in prev.get("frames", []):
+            orig_w = fr.get("orig_width")
+            orig_h = fr.get("orig_height")
+            orig_str = f" (orig {orig_w}×{orig_h})" if orig_w and orig_h else ""
+            console.print(
+                f"  video={fr.get('video')}, frame={fr.get('frame_idx')}, "
+                f"{fr.get('width')}×{fr.get('height')}{orig_str}"
+            )
+
+    # Unknown top-level HDF5 groups/datasets
+    if slp_info.unknown_toplevel:
+        console.print()
+        console.print(
+            f"[yellow]Unknown Top-Level HDF5 Entries:[/] "
+            f"{', '.join(slp_info.unknown_toplevel)}"
+        )
+        console.print(
+            "  [dim]Tip: pass --preserve-unknown when saving to carry these over.[/]"
+        )
+
+
+def _print_analysis_h5_format_details(h5_info: Any) -> None:
+    """Print detailed Analysis HDF5 format, preset, modalities, and datasets."""
+    console.print()
+    console.print(f"  [dim]Preset:[/]           {h5_info.preset or 'custom'}")
+    console.print(
+        f"  [dim]sleap-io version:[/] {h5_info.sleap_io_version or 'unknown'}"
+    )
+    console.print(
+        f"  [dim]Include occluded:[/] {'yes' if h5_info.include_occluded else 'no'}"
+    )
+    if h5_info.modalities:
+        console.print(f"  [dim]Modalities:[/]       {', '.join(h5_info.modalities)}")
+
+    if h5_info.datasets:
+        console.print()
+        console.print("[dim]Datasets:[/]")
+        table = Table(
+            box=box.SIMPLE, show_header=True, header_style="dim", padding=(0, 1)
+        )
+        table.add_column("Dataset", style="cyan")
+        table.add_column("Shape")
+        table.add_column("Dtype")
+        table.add_column("Dims", style="dim")
+        table.add_column("Compression")
+
+        for name, meta in h5_info.datasets.items():
+            shape = meta.get("shape")
+            shape_str = str(tuple(shape)) if shape is not None else ""
+            dims = meta.get("dims")
+            dims_str = ", ".join(dims) if dims else ""
+            table.add_row(
+                name,
+                shape_str,
+                str(meta.get("dtype", "")),
+                dims_str,
+                meta.get("compression") or "none",
+            )
+        console.print(table)
+
+
+def _print_unreadable_slp(
+    path: Path,
+    slp_info: Any,
+    error_msg: str,
+    *,
+    show_format: bool = False,
+) -> None:
+    """Print a Rich warning header panel for an unreadable/future SLP file."""
+    file_size = path.stat().st_size if path.exists() else 0
+    file_type = _format_file_type(None, slp_info=slp_info)
+    reason = slp_info.unreadable_reason or error_msg
+
+    header_lines = [
+        f"[bold cyan]{path.name}[/]",
+        f"[dim]{path.parent}[/]",
+        "",
+        f"[dim]Type:[/]     {file_type}",
+        f"[dim]Format:[/]   {slp_info.format_label()}",
+        f"[dim]Layout:[/]   {slp_info.layout}",
+        f"[dim]Size:[/]     {_format_file_size(file_size)}",
+    ]
+    if slp_info.required_features:
+        header_lines.append(
+            f"[dim]Requires:[/] {', '.join(slp_info.required_features)}"
+        )
+    if slp_info.unsupported_features:
+        header_lines.append(
+            f"[red]Unsupported:[/] {', '.join(slp_info.unsupported_features)}"
+        )
+    header_lines.append("")
+    header_lines.append(f"[yellow]⚠ Unreadable:[/] {reason}")
+    if "upgrade" not in reason.lower():
+        header_lines.append("[dim]Upgrade sleap-io to open this file.[/]")
+
+    console.print(
+        Panel(
+            "\n".join(header_lines),
+            title="[bold]sleap-io[/]",
+            title_align="left",
+            border_style="yellow",
+            box=box.ROUNDED,
+        ),
+        soft_wrap=False,
+    )
+    console.print(f"  [dim]Full:[/] {path.resolve()}")
+
+    if show_format:
+        console.print()
+        console.print("[bold]Format Details[/]")
+        _print_slp_format_details(slp_info)
+
+    console.print()
+
+
+def _build_unreadable_slp_json(
+    path: Path, slp_info: Any, error_msg: str
+) -> dict[str, Any]:
+    """Build JSON payload for an unreadable/future SLP file."""
+    file_size = path.stat().st_size if path.exists() else None
+    return {
+        "path": str(path.resolve()),
+        "name": path.name,
+        "size_bytes": file_size,
+        "format": "labels_package" if slp_info.has_embedded_videos else "labels",
+        "readable": False,
+        "error": slp_info.unreadable_reason or error_msg,
+        "slp": slp_info.to_dict(),
+    }
 
 
 def _print_video_standalone(path: Path, video: Video) -> None:
@@ -1007,7 +1431,8 @@ def _print_video_standalone(path: Path, video: Video) -> None:
             title_align="left",
             border_style="cyan",
             box=box.ROUNDED,
-        )
+        ),
+        soft_wrap=False,
     )
 
     # Additional details below panel
@@ -1752,6 +2177,13 @@ def _print_labeled_frame(labels: Labels, frame_idx: int) -> None:
     console.print(f"  [dim]Frame:[/]     {lf.frame_idx}")
     console.print(f"  [dim]Instances:[/] {len(lf)}")
 
+    if lf.is_negative:
+        console.print("  [dim]Negative:[/]  yes")
+
+    if lf.metadata:
+        meta_str = ", ".join(f"{k}={v!r}" for k, v in lf.metadata.items())
+        console.print(f"  [dim]Metadata:[/]  {meta_str}")
+
     # Masks and ROIs are separate frame-level fields; only show when present so
     # pose-only frames stay tidy.
     if lf.masks:
@@ -1760,6 +2192,7 @@ def _print_labeled_frame(labels: Labels, frame_idx: int) -> None:
         console.print(f"  [dim]ROIs:[/]      {len(lf.rois)}")
 
     # Instances as blocks
+    any_occluded = False
     for idx, inst in enumerate(lf.instances):
         console.print()
 
@@ -1775,23 +2208,45 @@ def _print_labeled_frame(labels: Labels, frame_idx: int) -> None:
         if isinstance(inst, PredictedInstance):
             parts.append(f"score={inst.score:.2f}")
 
-        n_visible = inst.n_visible
+        states = inst.point_states
+        n_visible = int(inst.n_visible)
+        n_occluded = int(np.count_nonzero(states == PointState.OCCLUDED))
+        n_absent = int(np.count_nonzero(states == PointState.ABSENT))
+        n_unlabeled = int(np.count_nonzero(states == PointState.UNLABELED))
         n_total = len(inst)
+
         parts.append(f"visible={n_visible}/{n_total}")
+        if n_occluded > 0:
+            parts.append(f"occluded={n_occluded}")
+        if n_absent > 0:
+            parts.append(f"absent={n_absent}")
+        if n_unlabeled > 0:
+            parts.append(f"unlabeled={n_unlabeled}")
 
         console.print(f"  [bold]Instance {idx}:[/] {', '.join(parts)}")
 
-        # Points as copyable Python list
-        pts = inst.numpy()
+        if inst.metadata:
+            inst_meta = ", ".join(f"{k}={v!r}" for k, v in inst.metadata.items())
+            console.print(f"    [dim]Metadata:[/] {inst_meta}")
+
+        # Points as copyable Python list (occluded estimates marked with *)
+        pts_raw = inst.numpy(invisible_as_nan=False)
         point_tuples = []
-        for pt in pts:
-            if not any(map(lambda x: x != x, pt)):  # Check for NaN (visible)
+        for pt, st in zip(pts_raw, states):
+            if st == PointState.VISIBLE and np.all(np.isfinite(pt)):
                 point_tuples.append(f"({pt[0]:.2f}, {pt[1]:.2f})")
+            elif st == PointState.OCCLUDED and np.all(np.isfinite(pt)):
+                any_occluded = True
+                point_tuples.append(f"({pt[0]:.2f}, {pt[1]:.2f})*")
             else:
-                point_tuples.append("(None, None)")  # NaN = not visible
+                point_tuples.append("(None, None)")
 
         points_str = f"[{', '.join(point_tuples)}]"
         console.print(f"    [green]points = {points_str}[/]")
+
+    if any_occluded:
+        console.print()
+        console.print("  [dim]* = occluded[/]")
 
 
 def _print_provenance(labels: Labels, compact: bool = False) -> None:
@@ -1973,14 +2428,39 @@ def _build_instance_dict(inst: Instance, index: int) -> dict:
         else:
             points.append([None, None])
 
+    states = inst.point_states
+    n_occluded = int(np.count_nonzero(states == PointState.OCCLUDED))
+    n_absent = int(np.count_nonzero(states == PointState.ABSENT))
+    n_unlabeled = int(np.count_nonzero(states == PointState.UNLABELED))
+    point_states = [_POINT_STATE_NAMES[int(s)] for s in states]
+    point_verified = [bool(v) for v in inst.points["verified"]]
+
     d: dict[str, Any] = {
         "index": index,
         "type": "predicted" if is_predicted else "user",
         "track": inst.track.name if inst.track else None,
-        "n_visible": inst.n_visible,
+        "n_visible": int(inst.n_visible),
+        "n_occluded": n_occluded,
+        "n_absent": n_absent,
+        "n_unlabeled": n_unlabeled,
         "n_nodes": len(inst),
         "points": points,
+        "point_states": point_states,
+        "point_verified": point_verified,
     }
+    if n_occluded > 0:
+        pts_occ = inst.numpy(invisible_as_nan=False)
+        points_with_occluded: list[list[float | None]] = []
+        for pt in pts_occ:
+            if np.all(np.isfinite(pt)):
+                points_with_occluded.append(
+                    [round(float(pt[0]), 2), round(float(pt[1]), 2)]
+                )
+            else:
+                points_with_occluded.append([None, None])
+        d["points_with_occluded"] = points_with_occluded
+    if inst.metadata:
+        d["metadata"] = dict(inst.metadata)
     if is_predicted:
         d["score"] = inst.score
     return d
@@ -2004,11 +2484,12 @@ def _build_labeled_frame_dict(labels: Labels, frame_idx: int) -> dict:
     lf = labels.labeled_frames[frame_idx]
     video_index = labels.videos.index(lf.video) if lf.video in labels.videos else None
 
-    return {
+    d: dict[str, Any] = {
         "lf_index": frame_idx,
         "video_index": video_index,
         "video_filename": lf.video.filename,
         "frame_idx": lf.frame_idx,
+        "is_negative": bool(lf.is_negative),
         "n_instances": len(lf),
         "n_masks": len(lf.masks),
         "n_rois": len(lf.rois),
@@ -2016,6 +2497,9 @@ def _build_labeled_frame_dict(labels: Labels, frame_idx: int) -> dict:
             _build_instance_dict(inst, i) for i, inst in enumerate(lf.instances)
         ],
     }
+    if lf.metadata:
+        d["metadata"] = dict(lf.metadata)
+    return d
 
 
 def _iter_frame_summaries(labels: Labels):
@@ -2113,6 +2597,9 @@ def _build_labels_json(
     labels: Labels,
     lf_index: int | None = None,
     include_frames: bool = False,
+    *,
+    slp_info: Any = None,
+    h5_info: Any = None,
 ) -> dict:
     """Build the full JSON payload for ``sio show --json`` on a labels file.
 
@@ -2121,13 +2608,15 @@ def _build_labels_json(
         labels: Loaded Labels object (eager or lazy).
         lf_index: If given, include full detail for this labeled frame.
         include_frames: If True, include a per-labeled-frame summary listing.
+        slp_info: Optional :class:`SlpFileInfo` for SLP files.
+        h5_info: Optional :class:`AnalysisH5Info` for Analysis HDF5 files.
 
     Returns:
         JSON-serializable dict with file info, stats, skeletons, videos,
-        tracks, identities, categories, and provenance.
+        tracks, identities, categories, provenance, and format metadata.
     """
     file_size = path.stat().st_size if path.exists() else None
-    is_pkg = _is_pkg_slp(path)
+    is_pkg = _has_embedded_videos(labels, slp_info=slp_info)
 
     n_total_frames = len(labels.labeled_frames)
     frame_counts = labels.n_frames_per_video()
@@ -2176,10 +2665,17 @@ def _build_labels_json(
             "n_tracks": len(labels.tracks),
             "n_identities": len(labels.identities),
             "n_categories": len(labels.categories),
+            "n_bboxes": len(labels.bboxes),
+            "n_centroids": len(labels.centroids),
             "n_masks": len(labels.masks),
+            "n_label_images": len(labels.label_images),
             "n_rois": len(labels.rois),
             "n_events": len(labels.events),
             "n_event_types": len(labels.event_types),
+            "n_sessions": len(labels.sessions),
+            "n_negative_frames": _count_negative_frames(labels),
+            "n_suggestions": len(labels.suggestions),
+            "n_preview_frames": _count_preview_frames(labels, slp_info=slp_info),
             "n_instances_with_identity_embedding": n_with_embeddings,
             "n_instances_with_category_embedding": n_with_category_embeddings,
         },
@@ -2209,6 +2705,11 @@ def _build_labels_json(
         ],
         "provenance": dict(labels.provenance),
     }
+
+    if slp_info is not None:
+        payload["slp"] = slp_info.to_dict()
+    elif h5_info is not None:
+        payload["analysis_h5"] = h5_info.to_dict()
 
     if include_frames:
         payload["frames"] = list(_iter_frame_summaries(labels))
@@ -2329,6 +2830,12 @@ def _build_video_file_json(path: Path, video: Video) -> dict:
     help="Print provenance/metadata info.",
 )
 @click.option(
+    "show_format",
+    "--format",
+    is_flag=True,
+    help="Print detailed file format, layout, tables, point states, and metadata info.",
+)
+@click.option(
     "show_all",
     "--all",
     "-a",
@@ -2362,25 +2869,28 @@ def show(
     video_index: int | None,
     tracks: bool,
     provenance: bool,
+    show_format: bool,
     show_all: bool,
     frames: bool,
     as_json: bool,
 ):
     """Print labels file summary with rich formatting.
 
-    Shows a header panel with file info and key statistics, followed by
-    skeleton definitions as copyable Python code.
+    Shows a header panel with file info, format details, and key statistics,
+    followed by skeleton definitions as copyable Python code.
 
-    Use the detail flags to show additional information.
+    Use the detail flags (--format, --skeleton, --video, --tracks, --provenance)
+    to show additional information.
 
     Use --json for machine-readable output that includes all details
-    (skeletons, videos, tracks, identities, provenance) in one structured
-    document.
+    (format info, skeletons, videos, tracks, identities, provenance) in one
+    structured document.
 
     [dim]Examples:[/]
 
         $ sio show labels.slp
         $ sio show -i labels.slp
+        $ sio show labels.slp --format
         $ sio show labels.slp --skeleton
         $ sio show labels.slp --lf 0
         $ sio show labels.slp --all
@@ -2397,6 +2907,7 @@ def show(
 
     # Expand --all flag
     if show_all:
+        show_format = True
         skeleton = True
         video = True
         tracks = True
@@ -2408,10 +2919,23 @@ def show(
     if open_videos is None:
         open_videos = video or show_all
 
+    suffix = path.suffix.lower()
     # Use lazy loading only for SLP files (other formats don't support it)
-    use_lazy = lazy and path.suffix.lower() == ".slp"
+    use_lazy = lazy and suffix == ".slp"
+
+    # Handle .hdf5 Analysis HDF5 files explicitly so load_file doesn't mistake
+    # them for HDF5Video.
+    is_hdf5_analysis = False
+    if suffix == ".hdf5" and path.exists():
+        from sleap_io.io import analysis_h5
+
+        is_hdf5_analysis = analysis_h5.is_analysis_h5_file(str(path))
+
     try:
-        obj = io_main.load_file(str(path), open_videos=open_videos, lazy=use_lazy)
+        if is_hdf5_analysis:
+            obj: Any = io_main.load_analysis_h5(str(path))
+        else:
+            obj = io_main.load_file(str(path), open_videos=open_videos, lazy=use_lazy)
     except (IndexError, KeyError):
         # Fall back to eager loading if lazy loading fails
         # (e.g., for files with sessions that require labeled_frames)
@@ -2419,11 +2943,50 @@ def show(
             obj = io_main.load_file(str(path), open_videos=open_videos, lazy=False)
         else:
             raise
+    except ValueError as e:
+        # Gracefully inspect unreadable future SLP files (e.g. format_id >= 4.0
+        # or unsupported required_features) instead of crashing.
+        if suffix == ".slp":
+            from sleap_io.io._slp_inspect import inspect_slp_file
+
+            unreadable_info = inspect_slp_file(path)
+            if unreadable_info is not None and not unreadable_info.readable:
+                if as_json:
+                    _echo_json(
+                        _build_unreadable_slp_json(path, unreadable_info, str(e))
+                    )
+                else:
+                    _print_unreadable_slp(
+                        path,
+                        unreadable_info,
+                        str(e),
+                        show_format=show_format,
+                    )
+                return
+        raise
+
+    # Inspect SLP or Analysis HDF5 format metadata when applicable
+    slp_info = None
+    h5_info = None
+    if isinstance(obj, Labels):
+        if suffix == ".slp":
+            from sleap_io.io._slp_inspect import inspect_slp_file
+
+            slp_info = inspect_slp_file(path, labels=obj)
+        elif suffix in (".h5", ".hdf5") and path.exists():
+            from sleap_io.io._slp_inspect import inspect_analysis_h5_file
+
+            h5_info = inspect_analysis_h5_file(path)
 
     if as_json:
         if isinstance(obj, Labels):
             payload = _build_labels_json(
-                path, obj, lf_index=lf_index, include_frames=frames
+                path,
+                obj,
+                lf_index=lf_index,
+                include_frames=frames,
+                slp_info=slp_info,
+                h5_info=h5_info,
             )
         elif isinstance(obj, Video):
             payload = _build_video_file_json(path, obj)
@@ -2436,11 +2999,13 @@ def show(
 
     if isinstance(obj, Labels):
         # Always show header
-        _print_header(path, obj)
+        _print_header(path, obj, slp_info=slp_info, h5_info=h5_info)
         console.print()
 
         # Determine if we're showing detailed views
-        show_details = skeleton or video or tracks or lf_index is not None
+        show_details = (
+            show_format or skeleton or video or tracks or lf_index is not None
+        )
 
         if not show_details:
             # Default: show compact summaries
@@ -2450,6 +3015,17 @@ def show(
             _print_embeddings_summary(obj)
         else:
             # Detailed views
+            if show_format:
+                console.print("[bold]Format Details[/]")
+                if slp_info is not None:
+                    _print_slp_format_details(slp_info)
+                elif h5_info is not None:
+                    _print_analysis_h5_format_details(h5_info)
+                else:
+                    console.print(
+                        "[dim]No SLP or Analysis HDF5 format details available.[/]"
+                    )
+
             if skeleton:
                 console.print("[bold]Skeleton Details[/]")
                 _print_skeleton_details(obj)
@@ -2525,6 +3101,23 @@ def _infer_input_format(path: Path) -> str | None:
             return "dlc"
         return "csv"
 
+    # HDF5 requires content-based detection (analysis_h5 vs jabs vs ambiguous)
+    if suffix in (".h5", ".hdf5"):
+        if path.exists():
+            from sleap_io.io import analysis_h5
+
+            if analysis_h5.is_analysis_h5_file(str(path)):
+                return "analysis_h5"
+            try:
+                import h5py
+
+                with h5py.File(str(path), "r") as f:
+                    if "poseest" in f:
+                        return "jabs"
+            except Exception:
+                pass
+        return None
+
     # Check unambiguous extensions
     if suffix in EXTENSION_TO_FORMAT:
         return EXTENSION_TO_FORMAT[suffix]
@@ -2568,6 +3161,9 @@ SLP_SAVE_OPTION_NAMES = (
     "compression",
     "image_format",
     "image_quality",
+    "preview",
+    "save_embedding_vectors",
+    "preserve_unknown",
 )
 
 _SLP_SAVE_OPTIONS = (
@@ -2629,7 +3225,81 @@ _SLP_SAVE_OPTIONS = (
             "(0-9) with --image-format png."
         ),
     ),
+    click.option(
+        "--preview",
+        "preview",
+        type=str,
+        default=None,
+        help=(
+            "Store downscaled JPEG preview frame(s) in /preview: auto (default), "
+            "none/false/0 (omit), true (capture 1 frame), or a positive integer "
+            "frame count."
+        ),
+    ),
+    click.option(
+        "--save-embedding-vectors/--no-save-embedding-vectors",
+        "save_embedding_vectors",
+        default=False,
+        help=(
+            "Save appearance embedding vectors (/embeddings) in output "
+            "(default: off; links are always saved)."
+        ),
+    ),
+    click.option(
+        "--preserve-unknown",
+        "preserve_unknown",
+        is_flag=True,
+        default=False,
+        help=(
+            "Carry over unrecognized top-level HDF5 groups/datasets from the "
+            "source SLP file (default: off)."
+        ),
+    ),
 )
+
+
+def _parse_preview_option(preview: str | bool | int) -> str | bool | int:
+    """Parse and validate a CLI ``--preview`` option value.
+
+    Accepts ``"auto"``, ``"none"``/``"false"``/``"0"`` (→ ``False``), ``"true"``
+    (→ ``True``), or a positive integer string (→ ``int``), validated eagerly via
+    :func:`sleap_io.io.slp._check_preview_option`.
+    """
+    from sleap_io.io.slp import _check_preview_option
+
+    parsed: str | bool | int
+    if isinstance(preview, str):
+        raw = preview.strip().lower()
+        if raw == "auto":
+            parsed = "auto"
+        elif raw in ("none", "false", "0"):
+            parsed = False
+        elif raw == "true":
+            parsed = True
+        else:
+            try:
+                parsed = int(raw)
+            except ValueError:
+                parsed = preview
+    else:
+        parsed = preview
+
+    try:
+        _check_preview_option(parsed)
+    except ValueError as e:
+        raise click.ClickException(
+            f"Invalid --preview value {preview!r}: {e} "
+            "(use 'auto', 'none'/'false'/'0', 'true', or a positive integer)."
+        )
+    return parsed
+
+
+def _needs_video_for_preview(slp_save: dict[str, Any]) -> bool:
+    """Return True if ``slp_save`` explicitly requests capturing preview frames."""
+    preview = slp_save.get("preview")
+    return preview is True or (
+        isinstance(preview, int) and not isinstance(preview, bool) and preview > 0
+    )
 
 
 def _slp_save_kwargs(
@@ -2639,6 +3309,9 @@ def _slp_save_kwargs(
     compression: str | None = None,
     image_format: str | None = None,
     image_quality: int | None = None,
+    preview: str | None = None,
+    save_embedding_vectors: bool = False,
+    preserve_unknown: bool = False,
 ) -> dict[str, Any]:
     """Check the shared SLP save options and turn them into `save_slp` arguments.
 
@@ -2649,6 +3322,9 @@ def _slp_save_kwargs(
         compression: `--compression`, or `None` if not given.
         image_format: `--image-format`, or `None` if not given.
         image_quality: `--image-quality`, or `None` if not given.
+        preview: `--preview`, or `None` if not given.
+        save_embedding_vectors: `--save-embedding-vectors`.
+        preserve_unknown: `--preserve-unknown`.
 
     Returns:
         The arguments to pass to `save_slp` (or `Labels.save`): each option
@@ -2676,15 +3352,25 @@ def _slp_save_kwargs(
         _check_embed_image_format(image_format, image_quality)
     except ValueError as e:
         raise click.ClickException(str(e).replace("image_", "--image-"))
+
+    parsed_preview: str | bool | int | None = None
+    if preview is not None:
+        parsed_preview = _parse_preview_option(preview)
+
     kwargs: dict[str, Any] = {}
     for name, value in (
         ("unlabeled_as", unlabeled_as),
         ("compression", compression),
         ("image_format", image_format),
         ("image_quality", image_quality),
+        ("preview", parsed_preview),
     ):
         if value is not None:
             kwargs[name] = value
+    if save_embedding_vectors:
+        kwargs["save_embedding_vectors"] = True
+    if preserve_unknown:
+        kwargs["preserve_unknown"] = True
     kwargs["slp_version"] = slp_version
     return kwargs
 
@@ -2769,16 +3455,24 @@ def _resolve_set_layout(slp_save: dict[str, Any], labels_list: list[Labels]) -> 
 )
 @_slp_save_options
 @click.option(
+    "--clean-legacy-points",
+    "clean_legacy_points",
+    is_flag=True,
+    default=False,
+    help=(
+        "Clear stale coordinates on hidden points and unmark visible NaN points "
+        "when reading SLP < 3.0 files. slp input only."
+    ),
+)
+@click.option(
     "--visibility-encoding",
     "visibility_encoding",
     type=click.Choice(["auto", "ternary", "binary", "legacy"]),
     default=None,
     help=(
-        "How to read keypoint visibility codes: legacy (the default: v=0 hidden, "
-        "any other code visible, as sleap-io < 0.10 read them), ternary (0/1/2: "
-        "v=0 unlabeled, v=1 occluded), binary (0/1, e.g. CrowdPose) or auto "
-        "(ternary or binary from the codes; the default with --v0-as or "
-        "SLEAP_IO_V3_DEFAULTS=1). coco and ultralytics input only."
+        "Keypoint visibility encoding for coco/ultralytics input or output. "
+        "Input accepts legacy (default), ternary (0/1/2), binary (0/1), or auto. "
+        "Output accepts ternary (default) or binary."
     ),
 )
 @click.option(
@@ -2789,6 +3483,15 @@ def _resolve_set_layout(slp_save: dict[str, Any], labels_list: list[Labels]) -> 
     help=(
         "How to read keypoints with v=0: unlabeled or absent (the pre-0.10 "
         "reading). coco and ultralytics input only."
+    ),
+)
+@click.option(
+    "--keep-metadata/--no-keep-metadata",
+    "keep_metadata",
+    default=None,
+    help=(
+        "Keep COCO annotation and image fields (ids, iscrowd, area, file names) "
+        "as record metadata. coco input only."
     ),
 )
 @click.option(
@@ -2823,6 +3526,16 @@ def _resolve_set_layout(slp_save: dict[str, Any], labels_list: list[Labels]) -> 
     help="Filter tracks with occupancy below this ratio (0-1). analysis_h5 only.",
 )
 @click.option(
+    "--include-occluded",
+    "include_occluded",
+    is_flag=True,
+    default=False,
+    help=(
+        "Keep estimated (x, y) coordinates for occluded points in the tracks "
+        "array instead of NaN. analysis_h5 output only."
+    ),
+)
+@click.option(
     "--coco-category-as-track",
     "coco_category_as_track",
     is_flag=True,
@@ -2847,13 +3560,16 @@ def convert(
     output_format: str | None,
     embed: str | None,
     slp_save: dict[str, Any],
+    clean_legacy_points: bool,
     visibility_encoding: str | None,
     v0_as: str | None,
+    keep_metadata: bool | None,
     csv_format: str,
     scorer: str,
     save_metadata: bool,
     h5_dim_order: str,
     min_occupancy: float,
+    include_occluded: bool,
     coco_category_as_track: bool,
     coco_segmentation: str,
 ):
@@ -2864,22 +3580,25 @@ def convert(
     but can be explicitly specified using --from and --to.
 
     [bold]Supported input formats:[/]
-    slp, nwb, coco, labelstudio, alphatracker, jabs, dlc, dlc_project,
-    csv, trackmate, ultralytics, leap
+    slp, nwb, coco, labelstudio, alphatracker, jabs, analysis_h5, dlc,
+    dlc_project, csv, trackmate, ultralytics, leap
 
     [bold]Supported output formats:[/]
     slp, nwb, coco, labelstudio, jabs, ultralytics, csv, analysis_h5
 
     A DeepLabCut project (a directory with config.yaml + labeled-data/, or its
     config.yaml directly) is auto-detected as dlc_project. For COCO input,
-    --coco-category-as-track and --coco-segmentation control identity tracks and
-    polygon handling. For COCO and Ultralytics input, --visibility-encoding and
-    --v0-as control how keypoint visibility codes are read. For SLP output,
+    --coco-category-as-track, --coco-segmentation, and --keep-metadata control
+    identity tracks, polygon handling, and record metadata. For COCO and
+    Ultralytics input/output, --visibility-encoding (and --v0-as for input)
+    control how keypoint visibility codes are read or written. For SLP output,
     --slp-version picks the layout (by default the 2.x layout SLEAP opens, unless
     the input is a format 3.0 file or needs format 3.0), --compression compresses
     the tables, --unlabeled-as sets how --slp-version v2 handles points marked as
-    not labeled, and --image-format and --image-quality set how embedded frames
-    are encoded.
+    not labeled, --preview controls embedded preview frames, --preserve-unknown
+    carries over unrecognized HDF5 entries, --save-embedding-vectors persists
+    embedding vectors, and --image-format and --image-quality set how embedded
+    frames are encoded.
 
     [dim]Examples:[/]
 
@@ -2891,11 +3610,13 @@ def convert(
         $ sio convert labels.slp -o labels.pkg.slp --embed user
         $ sio convert labels.slp -o labels.pkg.slp --embed user --image-format jpg
         $ sio convert labels.slp -o labels.v2.slp --slp-version v2
-        $ sio convert labels.slp -o labels.v3.slp --slp-version v3
+        $ sio convert labels.slp -o labels.v3.slp --slp-version v3 --clean-legacy-points
         $ sio convert coco.json -o v2.slp --slp-version v2 --unlabeled-as absent
         $ sio convert crowdpose.json -o labels.slp --visibility-encoding binary
+        $ sio convert labels.slp -o coco.json --to coco --visibility-encoding binary
         $ sio convert labels.slp -o dataset/ --to ultralytics
-        $ sio convert labels.slp -o analysis.h5 --to analysis_h5
+        $ sio convert labels.slp -o analysis.h5 --to analysis_h5 --include-occluded
+        $ sio convert analysis.h5 -o labels.slp
         $ sio convert labels.slp -o output.csv --csv-format frames
     """
     # Resolve input from positional arg or -i option
@@ -2945,35 +3666,70 @@ def convert(
     if embed is not None and resolved_output_format != "slp":
         raise click.ClickException("--embed is only valid for SLP output format.")
 
-    # Validate SLP output options
+    # Validate SLP output options (save_embedding_vectors also applies to analysis_h5)
     if resolved_output_format != "slp":
         for name, value in slp_save.items():
-            if name != "slp_version" or value != "auto":
-                flag = (
-                    "--slp-version (or --legacy-format)"
-                    if name == "slp_version"
-                    else "--" + name.replace("_", "-")
-                )
+            if name == "slp_version" and value == "auto":
+                continue
+            if name == "save_embedding_vectors":
+                if resolved_output_format == "analysis_h5":
+                    continue
                 raise click.ClickException(
-                    f"{flag} is only valid for SLP output format."
+                    "--save-embedding-vectors is only valid for SLP and analysis_h5 "
+                    "output formats."
                 )
+            flag = (
+                "--slp-version (or --legacy-format)"
+                if name == "slp_version"
+                else "--" + name.replace("_", "-")
+            )
+            raise click.ClickException(f"{flag} is only valid for SLP output format.")
+
+    # Validate analysis_h5-only output options
+    if include_occluded and resolved_output_format != "analysis_h5":
+        raise click.ClickException(
+            "--include-occluded is only valid for analysis_h5 output format."
+        )
+
+    # Validate SLP-only input options
+    if clean_legacy_points and resolved_input_format != "slp":
+        raise click.ClickException(
+            "--clean-legacy-points is only valid for slp input format."
+        )
+
+    # Validate COCO-only input options
+    if keep_metadata is not None and resolved_input_format != "coco":
+        raise click.ClickException(
+            "--keep-metadata/--no-keep-metadata is only valid for coco input format."
+        )
 
     # Validate keypoint visibility options
-    for flag, value in [
-        ("--visibility-encoding", visibility_encoding),
-        ("--v0-as", v0_as),
-    ]:
-        if value is not None and resolved_input_format not in ("coco", "ultralytics"):
+    in_vis = resolved_input_format in ("coco", "ultralytics")
+    out_vis = resolved_output_format in ("coco", "ultralytics")
+    if visibility_encoding is not None:
+        if not in_vis and not out_vis:
             raise click.ClickException(
-                f"{flag} is only valid for coco and ultralytics input formats."
+                "--visibility-encoding is only valid for coco and ultralytics "
+                "input or output formats."
             )
+        if out_vis and not in_vis and visibility_encoding not in ("ternary", "binary"):
+            raise click.ClickException(
+                f"--visibility-encoding {visibility_encoding!r} is not valid for "
+                f"{resolved_output_format} output; use 'ternary' or 'binary'."
+            )
+    if v0_as is not None and not in_vis:
+        raise click.ClickException(
+            "--v0-as is only valid for coco and ultralytics input formats."
+        )
 
     # Determine if we need video access:
     # - Embedding frames requires video access
+    # - Explicit preview capture requires video access
     # - Ultralytics output exports images, requires video access
     # - NWB output needs video metadata
     needs_video = (
         embed is not None
+        or _needs_video_for_preview(slp_save)
         or resolved_output_format == "ultralytics"
         or resolved_output_format == "nwb"
     )
@@ -2981,19 +3737,29 @@ def convert(
     # Load the input file
     # Note: open_videos is only valid for SLP format
     try:
-        load_kwargs: dict = {"format": resolved_input_format}
+        load_kwargs: dict[str, Any] = {"format": resolved_input_format}
         if resolved_input_format == "slp":
             load_kwargs["open_videos"] = needs_video
+            if clean_legacy_points:
+                load_kwargs["clean_legacy_points"] = True
         elif resolved_input_format == "coco":
             load_kwargs["category_as_track"] = coco_category_as_track
             load_kwargs["segmentation_format"] = coco_segmentation
-        # Only pass the visibility options the user gave, so the loaders' own
-        # defaults apply otherwise.
-        if visibility_encoding is not None:
+            if keep_metadata is not None:
+                load_kwargs["keep_metadata"] = keep_metadata
+        # Only pass the visibility options the user gave when reading coco/ultralytics,
+        # so the loaders' own defaults apply otherwise.
+        if in_vis and visibility_encoding is not None:
             load_kwargs["visibility_encoding"] = visibility_encoding
-        if v0_as is not None:
+        if in_vis and v0_as is not None:
             load_kwargs["v0_as"] = v0_as
-        labels = io_main.load_file(str(input_path), **load_kwargs)
+        if resolved_input_format == "analysis_h5" and input_path.exists():
+            # Load directly so both .h5 and .hdf5 local files work.
+            labels = io_main.load_analysis_h5(str(input_path))
+        elif resolved_input_format == "jabs" and input_path.exists():
+            labels = io_main.load_jabs(str(input_path))
+        else:
+            labels = io_main.load_file(str(input_path), **load_kwargs)
     except Exception as e:
         raise click.ClickException(f"Failed to load input file: {e}")
 
@@ -3006,9 +3772,11 @@ def convert(
     if resolved_output_format == "ultralytics":
         output_path.mkdir(parents=True, exist_ok=True)
 
-    # Warn when frame-spanning events would be silently dropped: only SLP persists
-    # events / event types, so any other target discards them.
-    if resolved_output_format != "slp" and (labels.events or labels.event_types):
+    # Warn when frame-spanning events would be silently dropped: only SLP and
+    # Analysis HDF5 persist events / event types, so other targets discard them.
+    if resolved_output_format not in ("slp", "analysis_h5") and (
+        labels.events or labels.event_types
+    ):
         n_ev = len(labels.events)
         n_et = len(labels.event_types)
         click.echo(
@@ -3020,7 +3788,7 @@ def convert(
 
     # Save the output file
     try:
-        save_kwargs: dict = {"format": resolved_output_format}
+        save_kwargs: dict[str, Any] = {"format": resolved_output_format}
         # For SLP output, preserve existing embedded videos by default.
         # Use embed=None (preserve state) unless user explicitly specified --embed.
         if resolved_output_format == "slp":
@@ -3030,6 +3798,8 @@ def convert(
                 # Preserve any existing embedded images
                 save_kwargs["embed"] = None
             save_kwargs.update(slp_save)
+        if out_vis and visibility_encoding in ("ternary", "binary"):
+            save_kwargs["visibility_encoding"] = visibility_encoding
         # Handle CSV-specific options
         if resolved_output_format == "csv":
             io_main.save_csv(
@@ -3040,11 +3810,21 @@ def convert(
                 save_metadata=save_metadata,
             )
         elif resolved_output_format == "analysis_h5":
+            labels_path_str = (
+                _redact_url(str(input_path))
+                if _is_url(str(input_path))
+                else str(input_path)
+            )
             io_main.save_analysis_h5(
                 labels,
                 str(output_path),
+                labels_path=labels_path_str,
                 preset=h5_dim_order,
                 min_occupancy=min_occupancy,
+                include_occluded=include_occluded,
+                save_embedding_vectors=bool(
+                    slp_save.get("save_embedding_vectors", False)
+                ),
             )
         else:
             io_main.save_file(labels, str(output_path), **save_kwargs)
@@ -3142,6 +3922,26 @@ def convert(
     help="Save extended metadata in HDF5 for round-trip support. Default: yes.",
 )
 @click.option(
+    "--include-occluded",
+    "include_occluded",
+    is_flag=True,
+    default=False,
+    help=(
+        "Keep estimated (x, y) coordinates for occluded points in the tracks "
+        "array instead of NaN. HDF5 only."
+    ),
+)
+@click.option(
+    "--save-embedding-vectors",
+    "save_embedding_vectors",
+    is_flag=True,
+    default=False,
+    help=(
+        "Save appearance embedding vectors (/embeddings) in HDF5 output "
+        "(default: off). HDF5 only."
+    ),
+)
+@click.option(
     "-v",
     "--video",
     "video_spec",
@@ -3195,6 +3995,8 @@ def export(
     h5_dim_order: str,
     min_occupancy: float,
     h5_save_metadata: bool,
+    include_occluded: bool,
+    save_embedding_vectors: bool,
     video_spec: str | None,
     include_empty: bool,
     start_frame: int | None,
@@ -3218,6 +4020,9 @@ def export(
 
         # Export to Analysis HDF5
         $ sio export predictions.slp -o analysis.h5
+
+        # Export to Analysis HDF5 keeping occluded point coordinates
+        $ sio export labels.slp -o analysis.h5 --include-occluded
 
         # Export specific video with frame range
         $ sio export multi.slp -o vid0.csv -v 0 --start 100 --end 500
@@ -3247,11 +4052,19 @@ def export(
                 "Please specify --format csv or --format h5."
             )
 
-    # Validate chunk_size with output format
+    # Validate format-specific options
     if chunk_size is not None and output_format == "h5":
         raise click.ClickException(
             "Chunked writing (--chunk-size) is not supported for HDF5 format. "
             "Use CSV format for memory-efficient export of large datasets."
+        )
+    if include_occluded and output_format != "h5":
+        raise click.ClickException(
+            "--include-occluded is only supported for HDF5 format."
+        )
+    if save_embedding_vectors and output_format != "h5":
+        raise click.ClickException(
+            "--save-embedding-vectors is only supported for HDF5 format."
         )
 
     # Load input file
@@ -3267,6 +4080,9 @@ def export(
 
     # Resolve video specification
     video_outputs = _resolve_video_spec(labels, video_spec, output_path)
+    labels_path_str = (
+        _redact_url(str(input_path)) if _is_url(str(input_path)) else str(input_path)
+    )
 
     # Export each video
     for video, out_path in video_outputs:
@@ -3291,10 +4107,16 @@ def export(
                     labels,
                     str(out_path),
                     video=video,
+                    labels_path=labels_path_str,
                     all_frames=include_empty,
                     min_occupancy=min_occupancy,
                     preset=h5_dim_order,
                     save_metadata=h5_save_metadata,
+                    start_frame=start_frame,
+                    end_frame=end_frame,
+                    include_scores=include_scores,
+                    include_occluded=include_occluded,
+                    save_embedding_vectors=save_embedding_vectors,
                 )
             click.echo(f"Exported: {out_path}")
         except Exception as e:
@@ -3435,8 +4257,8 @@ def split(
             "Reduce --train, --val, or --test."
         )
 
-    # Load the input file (don't need video access unless embedding)
-    needs_video = embed is not None
+    # Load the input file (open videos only if embedding or capturing previews)
+    needs_video = embed is not None or _needs_video_for_preview(slp_save)
     try:
         suffix = input_path.suffix.lower()
         load_kwargs: dict = {}
@@ -3645,9 +4467,10 @@ def unsplit(
     # Load the first file
     first_file = expanded_files[0]
     click.echo(f"Loading: {first_file.name}")
+    needs_video = embed is not None or _needs_video_for_preview(slp_save)
 
     try:
-        labels = io_main.load_file(str(first_file), open_videos=embed is not None)
+        labels = io_main.load_file(str(first_file), open_videos=needs_video)
     except Exception as e:
         raise click.ClickException(f"Failed to load {first_file}: {e}")
 
@@ -3664,7 +4487,7 @@ def unsplit(
         click.echo(f"Merging: {input_file.name}")
 
         try:
-            other = io_main.load_file(str(input_file), open_videos=embed is not None)
+            other = io_main.load_file(str(input_file), open_videos=needs_video)
         except Exception as e:
             raise click.ClickException(f"Failed to load {input_file}: {e}")
 
@@ -3794,6 +4617,16 @@ def unsplit(
     help="Instance matching method for overlapping frames.",
 )
 @click.option(
+    "--unmapped",
+    type=click.Choice(["absent", "unlabeled"]),
+    default=None,
+    help=(
+        "How to fill nodes of a matched skeleton that an incoming instance "
+        "has no point for: absent (hidden, pre-0.10 default) or unlabeled "
+        "(requires SLP format 3.0)."
+    ),
+)
+@click.option(
     "--embed",
     type=click.Choice(["user", "all", "suggestions", "source"]),
     help="Embed frames in output file.",
@@ -3815,6 +4648,7 @@ def merge(
     category: str,
     frame: str,
     instance: str,
+    unmapped: str | None,
     embed: str | None,
     verbose: bool,
     slp_save: dict[str, Any],
@@ -3897,9 +4731,10 @@ def merge(
     # Load the first file
     first_file = expanded_files[0]
     click.echo(f"Loading: {first_file.name}")
+    needs_video = embed is not None or _needs_video_for_preview(slp_save)
 
     try:
-        labels = io_main.load_file(str(first_file), open_videos=embed is not None)
+        labels = io_main.load_file(str(first_file), open_videos=needs_video)
     except Exception as e:
         raise click.ClickException(f"Failed to load {first_file}: {e}")
 
@@ -3917,15 +4752,20 @@ def merge(
 
     # Select how the global identity and category catalogs are deduped during
     # merge ("name" or "identity"), forwarded to Labels.merge() as the identity
-    # and category matcher methods.
-    merge_identity_kwargs: dict = {"identity": identity, "category": category}
+    # and category matcher methods (plus --unmapped if given).
+    merge_extra_kwargs: dict[str, Any] = {
+        "identity": identity,
+        "category": category,
+    }
+    if unmapped is not None:
+        merge_extra_kwargs["unmapped"] = unmapped
 
     # Merge remaining files
     for input_file in expanded_files[1:]:
         click.echo(f"Merging: {input_file.name}")
 
         try:
-            other = io_main.load_file(str(input_file), open_videos=embed is not None)
+            other = io_main.load_file(str(input_file), open_videos=needs_video)
         except Exception as e:
             raise click.ClickException(f"Failed to load {input_file}: {e}")
 
@@ -3944,7 +4784,7 @@ def merge(
             track=track,
             frame=frame,
             instance=instance,
-            **merge_identity_kwargs,
+            **merge_extra_kwargs,
         )
 
         frames_added = len(labels) - frames_before
@@ -4115,9 +4955,10 @@ def filenames(
         len(new_filenames) > 0 or len(filename_map) > 0 or len(prefix_map) > 0
     )
 
-    # Load the input file (no video access needed)
+    # Load the input file (open videos only if explicitly capturing previews)
+    needs_video = has_update_flags and _needs_video_for_preview(slp_save)
     try:
-        labels = io_main.load_file(str(input_path), open_videos=False)
+        labels = io_main.load_file(str(input_path), open_videos=needs_video)
     except Exception as e:
         raise click.ClickException(f"Failed to load input file: {e}")
 
@@ -4209,22 +5050,22 @@ def filenames(
     # Capture old filenames for comparison
     old_filenames = [v.filename for v in labels.videos]
 
-    # Apply replacement (no video access needed)
+    # Apply replacement (open videos only if explicitly capturing previews)
     try:
         if new_filenames:
             labels.replace_filenames(
                 new_filenames=list(new_filenames),
-                open_videos=False,
+                open_videos=needs_video,
             )
         elif filename_map:
             labels.replace_filenames(
                 filename_map=dict(filename_map),
-                open_videos=False,
+                open_videos=needs_video,
             )
         elif prefix_map:
             labels.replace_filenames(
                 prefix_map=dict(prefix_map),
-                open_videos=False,
+                open_videos=needs_video,
             )
     except ValueError as e:
         raise click.ClickException(str(e))
@@ -5240,6 +6081,16 @@ def _analyze_video_colors(labels: Labels) -> list[dict]:
     "'grayscale' forces 1-channel, 'rgb' forces 3-channel, "
     "'auto' resets to autodetection.",
 )
+@click.option(
+    "--clean-legacy-points/--no-clean-legacy-points",
+    "clean_legacy_points",
+    default=False,
+    show_default=True,
+    help=(
+        "Clear stale coordinates on hidden points and unmark visible NaN "
+        "points in SLP < 3.0 files."
+    ),
+)
 # Mode options
 @click.option(
     "--dry-run",
@@ -5273,6 +6124,7 @@ def fix(
     prefix_map: tuple[tuple[str, str], ...],
     filename_map: tuple[tuple[str, str], ...],
     video_color_mode: str | None,
+    clean_legacy_points: bool,
     dry_run: bool,
     verbose: bool,
     slp_save: dict[str, Any],
@@ -5284,6 +6136,7 @@ def fix(
     • [bold]Duplicate videos[/]: Merges videos that point to the same file
     • [bold]Multiple skeletons[/]: Removes unused or prediction-only skeletons
     • [bold]Predictions[/]: Optionally removes all or untracked predictions
+    • [bold]Legacy points[/]: Optionally clears stale hidden coords in SLP < 3.0 files
     • [bold]Path fixes[/]: Updates video paths with --prefix or --map
     • [bold]Video color[/]: Sets video color mode (grayscale/rgb/auto)
     • [bold]Cleanup[/]: Removes empty frames, unused tracks, etc.
@@ -5296,6 +6149,7 @@ def fix(
         $ sio fix labels.slp --remove-predictions    # Remove all predictions
         $ sio fix labels.slp --remove-untracked-predictions  # Surgical removal
         $ sio fix labels.slp --consolidate-skeletons # Force single skeleton
+        $ sio fix labels.slp --clean-legacy-points --slp-version v3
         $ sio fix labels.slp --prefix "C:\\data" /mnt/data
         $ sio fix labels.slp --video-color grayscale # Force grayscale mode
     """
@@ -5319,10 +6173,11 @@ def fix(
     has_filename_opts = len(prefix_map) > 0 or len(filename_map) > 0
 
     # Load the input file (redact credentials from URLs before display)
+    needs_video = not dry_run and _needs_video_for_preview(slp_save)
     display_input = _redact_url(str(input_path)) if input_is_url else input_path
     console.print(f"[bold]Loading:[/] {display_input}")
     try:
-        labels = io_main.load_file(str(input_path), open_videos=False)
+        labels = io_main.load_file(str(input_path), open_videos=needs_video)
     except Exception as e:
         raise click.ClickException(f"Failed to load input file: {e}")
 
@@ -5377,6 +6232,12 @@ def fix(
                 n_predictions += 1
                 if inst.track is None:
                     n_untracked_predictions += 1
+
+    # Analyze legacy point issues (< 3.0 SLP files)
+    from sleap_io.io._slp_inspect import count_legacy_point_issues
+
+    legacy_point_issues = count_legacy_point_issues(labels)
+    n_legacy_points = legacy_point_issues["total_affected"]
 
     # ==========================================================================
     # REPORT FINDINGS
@@ -5481,6 +6342,29 @@ def fix(
     else:
         console.print("[green]✓ Predictions:[/] None")
 
+    # Legacy points section (relevant for SLP < 3.0 files)
+    if n_legacy_points > 0:
+        stale = legacy_point_issues["stale_hidden_coords"]
+        vis_nan = legacy_point_issues["visible_nan"]
+        console.print(
+            f"[yellow]⚠ Legacy Points:[/] Found {stale} hidden point(s) with "
+            f"stale coords, {vis_nan} visible point(s) with NaN coords"
+        )
+        from sleap_io.io.format_defaults import get_v3_defaults
+
+        writing_v3 = slp_save.get("slp_version") == "v3" or (
+            slp_save.get("slp_version", "auto") == "auto" and get_v3_defaults()
+        )
+        if not clean_legacy_points and writing_v3:
+            console.print()
+            console.print(
+                "[yellow]⚠  WARNING: Upgrading to SLP v3 without "
+                "--clean-legacy-points will preserve stale hidden coordinates "
+                "as occluded estimates! Pass --clean-legacy-points to clear them.[/]"
+            )
+    elif labels.source_format_id is not None and labels.source_format_id < 3.0:
+        console.print("[green]✓ Legacy Points:[/] None")
+
     # ==========================================================================
     # DETERMINE ACTIONS
     # ==========================================================================
@@ -5540,6 +6424,10 @@ def fix(
         actions.append(
             f"Set video color mode to '{video_color_mode}' for {n_videos} video(s)"
         )
+
+    # Legacy points cleanup
+    if clean_legacy_points and n_legacy_points > 0:
+        actions.append(f"Clean {n_legacy_points} legacy point(s)")
 
     # Cleanup actions (these happen after other modifications)
     if remove_empty_instances:
@@ -5671,12 +6559,12 @@ def fix(
             if prefix_map:
                 labels.replace_filenames(
                     prefix_map=dict(prefix_map),
-                    open_videos=False,
+                    open_videos=needs_video,
                 )
             elif filename_map:
                 labels.replace_filenames(
                     filename_map=dict(filename_map),
-                    open_videos=False,
+                    open_videos=needs_video,
                 )
         except ValueError as e:
             raise click.ClickException(f"Failed to update filenames: {e}")
@@ -5684,6 +6572,11 @@ def fix(
     # 7. Apply video color mode
     if video_color_mode is not None:
         labels.set_video_color_mode(video_color_mode)
+
+    # 7b. Clean legacy points (before empty-instance cleanup so instances whose
+    # only coords were stale hidden points can be cleaned if requested)
+    if clean_legacy_points and n_legacy_points > 0:
+        labels.clean_legacy_points()
 
     # 8. Cleanup (order: empty instances -> tracks -> unlabeled videos -> frames)
     # Empty instances first (may create empty frames)

@@ -489,6 +489,11 @@ def save_analysis_h5(
     node_dim: int | None = None,
     xy_dim: int | None = None,
     save_metadata: bool = True,
+    include_occluded: bool = False,
+    save_embedding_vectors: bool = False,
+    start_frame: int | None = None,
+    end_frame: int | None = None,
+    include_scores: bool = True,
 ) -> None:
     """Save Labels to SLEAP Analysis HDF5 file.
 
@@ -516,6 +521,17 @@ def save_analysis_h5(
         xy_dim: Position of the xy dimension (0-3).
         save_metadata: Store extended metadata for full round-trip.
             Default True.
+        include_occluded: If False (default), ``tracks`` holds ``NaN`` for all
+            non-visible points. If True, ``PointState.OCCLUDED`` points keep
+            their estimated ``(x, y)`` coordinates in ``tracks``.
+        save_embedding_vectors: Opt-in flag (matching ``save_slp``). When True,
+            writes ``/embeddings`` with appearance vectors for exported
+            detections. Default False.
+        start_frame: Inclusive start frame index (overrides ``all_frames``
+            start when set).
+        end_frame: Exclusive end frame index.
+        include_scores: When False, omit ``point_scores``, ``instance_scores``,
+            ``tracking_scores`` (and 3D score arrays). Default True.
 
     See Also:
         load_analysis_h5: Load Labels from Analysis HDF5 file.
@@ -535,6 +551,11 @@ def save_analysis_h5(
         node_dim=node_dim,
         xy_dim=xy_dim,
         save_metadata=save_metadata,
+        include_occluded=include_occluded,
+        save_embedding_vectors=save_embedding_vectors,
+        start_frame=start_frame,
+        end_frame=end_frame,
+        include_scores=include_scores,
     )
 
 
@@ -1877,6 +1898,11 @@ def save_file(
                 "node_dim",
                 "xy_dim",
                 "save_metadata",
+                "include_occluded",
+                "save_embedding_vectors",
+                "start_frame",
+                "end_frame",
+                "include_scores",
             )
         }
         save_analysis_h5(labels, filename, **analysis_kwargs)
