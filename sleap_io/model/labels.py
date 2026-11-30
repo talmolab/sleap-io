@@ -259,6 +259,16 @@ class Labels:
         default=None, init=False, repr=False, eq=False, hash=False
     )
 
+    # Whether these labels were loaded from an SLP file older than 3.0 without
+    # cleaning up its points (`clean_legacy_points=False`), so hidden points with
+    # coordinates hold the file's stale positions rather than occluded estimates. A
+    # save with `slp_version="auto"` then keeps the 2.x layout for them (see
+    # `sleap_io.io.slp._count_occluded_points`). Kept by `copy`, `extract` and
+    # `materialize`; cleared by `clean_legacy_points`.
+    _raw_legacy_points: bool = field(
+        default=False, init=False, repr=False, eq=False, hash=False
+    )
+
     # Frame index: (id(video), frame_idx) -> LabeledFrame. Rebuilt on demand.
     _frame_index: "dict[tuple[int, int], LabeledFrame] | None" = field(
         default=None, init=False, repr=False, eq=False
@@ -567,6 +577,9 @@ class Labels:
             materialized, replaced=copied_rois
         )
         materialized_labels._source_format_id = getattr(self, "_source_format_id", None)
+        materialized_labels._raw_legacy_points = getattr(
+            self, "_raw_legacy_points", False
+        )
         return materialized_labels
 
     @property
@@ -616,7 +629,10 @@ class Labels:
         hidden positions, which then read as occluded estimates for good, so clean
         up first if they are stale. And an occluded estimate saved in the 2.x
         layout can't be told from a stale position when the file is read back, so
-        this clears it; save as format 3.0 to keep occluded estimates.
+        this clears it. A save with `slp_version="auto"` therefore writes labels
+        holding occluded estimates in format 3.0, except labels loaded from an old
+        file with `clean_legacy_points=False` (until this is called), whose hidden
+        coordinates are the file's stale positions and stay in the 2.x layout.
 
         After a `merge`, every instance is cleaned or not by the value of the labels
         merged into (see `source_format_id`).
@@ -644,6 +660,7 @@ class Labels:
         source = self.source_format_id
         if source is None or source >= 3.0:
             return 0
+        self._raw_legacy_points = False
         unlabel_hidden = legacy_hidden == "unlabeled"
         changed = 0
         if self.is_lazy:
@@ -1145,6 +1162,7 @@ class Labels:
                 lazy_store=new_store,
             )
             labels_copy._source_format_id = getattr(self, "_source_format_id", None)
+            labels_copy._raw_legacy_points = getattr(self, "_raw_legacy_points", False)
         else:
             # __getstate__ excludes _label_image_file (h5py can't be deepcopied)
             labels_copy = deepcopy(self)
@@ -3442,6 +3460,7 @@ class Labels:
         labels._carried_columns = self._carried_columns
         # A subset of a format 3.0 file is saved in format 3.0 too.
         labels._source_format_id = getattr(self, "_source_format_id", None)
+        labels._raw_legacy_points = getattr(self, "_raw_legacy_points", False)
 
         return labels
 

@@ -492,7 +492,10 @@ def test_source_format_id_follows_saves(tmp_path):
     inst = _instance()
     inst.points["visible"][1] = False  # An occluded estimate.
     labels = Labels([LabeledFrame(video=Video("v.mp4"), frame_idx=0, instances=[inst])])
-    save_slp(labels, str(tmp_path / "a.slp"))
+    # Saved in the 2.x layout on request: occluded estimates need format 3.0, so an
+    # explicit "v2" warns that loading the file clears them.
+    with pytest.warns(UserWarning, match="occluded"):
+        save_slp(labels, str(tmp_path / "a.slp"), slp_version="v2")
     # Built in memory, saved in the 2.x layout: still not an old file, so the
     # clean-up leaves its occluded estimate alone.
     assert labels.source_format_id is None
