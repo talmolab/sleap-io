@@ -3461,13 +3461,14 @@ def _resolve_set_layout(slp_save: dict[str, Any], labels_list: list[Labels]) -> 
 )
 @_slp_save_options
 @click.option(
-    "--clean-legacy-points",
+    "--clean-legacy-points/--no-clean-legacy-points",
     "clean_legacy_points",
-    is_flag=True,
-    default=False,
+    default=None,
     help=(
-        "Clear stale coordinates on hidden points and unmark visible NaN points "
-        "when reading SLP < 3.0 files. slp input only."
+        "When reading SLP < 3.0 files, clear stale coordinates on hidden points and "
+        "hide visible points without coordinates (default: clean, as the library "
+        "loads them). --no-clean-legacy-points keeps the points as stored. "
+        "slp input only."
     ),
 )
 @click.option(
@@ -3566,7 +3567,7 @@ def convert(
     output_format: str | None,
     embed: str | None,
     slp_save: dict[str, Any],
-    clean_legacy_points: bool,
+    clean_legacy_points: bool | None,
     visibility_encoding: str | None,
     v0_as: str | None,
     keep_metadata: bool | None,
@@ -3604,7 +3605,9 @@ def convert(
     not labeled, --preview controls embedded preview frames, --preserve-unknown
     carries over unrecognized HDF5 entries, --save-embedding-vectors persists
     embedding vectors, and --image-format and --image-quality set how embedded
-    frames are encoded.
+    frames are encoded. SLP input older than format 3.0 has its legacy points
+    cleaned on read (stale coordinates on hidden points cleared), as the library
+    loads it; pass --no-clean-legacy-points to keep the points as stored.
 
     [dim]Examples:[/]
 
@@ -3616,7 +3619,8 @@ def convert(
         $ sio convert labels.slp -o labels.pkg.slp --embed user
         $ sio convert labels.slp -o labels.pkg.slp --embed user --image-format jpg
         $ sio convert labels.slp -o labels.v2.slp --slp-version v2
-        $ sio convert labels.slp -o labels.v3.slp --slp-version v3 --clean-legacy-points
+        $ sio convert labels.slp -o labels.v3.slp --slp-version v3
+        $ sio convert old.slp -o raw.slp --no-clean-legacy-points
         $ sio convert coco.json -o v2.slp --slp-version v2 --unlabeled-as absent
         $ sio convert crowdpose.json -o labels.slp --visibility-encoding binary
         $ sio convert labels.slp -o coco.json --to coco --visibility-encoding binary
@@ -3698,9 +3702,10 @@ def convert(
         )
 
     # Validate SLP-only input options
-    if clean_legacy_points and resolved_input_format != "slp":
+    if clean_legacy_points is not None and resolved_input_format != "slp":
         raise click.ClickException(
-            "--clean-legacy-points is only valid for slp input format."
+            "--clean-legacy-points/--no-clean-legacy-points is only valid for slp "
+            "input format."
         )
 
     # Validate COCO-only input options
@@ -3746,8 +3751,12 @@ def convert(
         load_kwargs: dict[str, Any] = {"format": resolved_input_format}
         if resolved_input_format == "slp":
             load_kwargs["open_videos"] = needs_video
-            if clean_legacy_points:
-                load_kwargs["clean_legacy_points"] = True
+            # Clean legacy (< 3.0) points unless asked not to, matching the
+            # library default. `legacy_hidden` is never passed, so its default
+            # ("absent") applies and `clean_legacy_points=False` stays valid.
+            load_kwargs["clean_legacy_points"] = (
+                True if clean_legacy_points is None else clean_legacy_points
+            )
         elif resolved_input_format == "coco":
             load_kwargs["category_as_track"] = coco_category_as_track
             load_kwargs["segmentation_format"] = coco_segmentation
