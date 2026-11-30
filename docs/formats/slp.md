@@ -476,8 +476,11 @@ outside `data` are skipped, and a group missing one of the datasets above is
 ignored. A group without `@format_version` is read as version 1. A group whose
 `@format_version` is not a whole number from 1 to the version this sleap-io
 writes is skipped with a `UserWarning`: the labels load as usual, with no
-preview frames. Saving such labels again doesn't carry the skipped group over
-(the next save writes a new preview by the rules above).
+preview frames, and `sio show` reports the group as skipped. A group in a newer
+layout (a larger whole number) is carried over unchanged when the labels are
+saved in place or with `preserve_unknown=True` and `preview="auto"`, unless the
+save writes a new preview; any other save drops it. A group with an invalid
+version is always dropped.
 
 ## Skeletons
 

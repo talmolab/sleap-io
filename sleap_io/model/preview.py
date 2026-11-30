@@ -44,6 +44,27 @@ def parse_preview_format_version(value: object) -> int | None:
     return int(number)
 
 
+def preview_version_status(attrs: object) -> tuple[int | None, str]:
+    """Classify a `/preview` group by its `format_version` attribute.
+
+    Args:
+        attrs: The group's HDF5 attributes (a mapping).
+
+    Returns:
+        `(version, status)`. A missing attribute is version 1. `status` is `"ok"`
+        for a version from 1 to `PREVIEW_FORMAT_VERSION`, `"newer"` for a whole
+        number above it (a layout a newer sleap-io writes), and `"invalid"` for
+        anything else (`version` is then `None` unless it was a whole number).
+    """
+    raw = attrs.get("format_version", 1) if hasattr(attrs, "get") else 1
+    version = parse_preview_format_version(raw)
+    if version is None or version < 1:
+        return version, "invalid"
+    if version > PREVIEW_FORMAT_VERSION:
+        return version, "newer"
+    return version, "ok"
+
+
 def _to_uint8_image(image: np.ndarray) -> np.ndarray:
     """Normalize an image array to contiguous uint8 ``(H, W)`` or ``(H, W, 3)``."""
     arr = np.asarray(image)

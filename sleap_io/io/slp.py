@@ -176,7 +176,7 @@ from sleap_io.model.preview import (
     DEFAULT_PREVIEW_QUALITY,
     PREVIEW_FORMAT_VERSION,
     PreviewFrame,
-    parse_preview_format_version,
+    preview_version_status,
 )
 from sleap_io.model.record_metadata import metadata_column_kinds
 from sleap_io.model.roi import ROI, PredictedROI, UserROI
@@ -12550,9 +12550,12 @@ def read_preview(
 
     Warns:
         UserWarning: If the group's ``format_version`` attribute is not a whole
-            number from 1 to `PREVIEW_FORMAT_VERSION`. The preview is skipped and
-            the labels load as usual. A group without the attribute is read as
-            version 1.
+            number from 1 to `PREVIEW_FORMAT_VERSION` (see
+            `preview_version_status`). The preview is skipped and the labels load
+            as usual. A group without the attribute is read as version 1. A group
+            in a newer layout is carried through saves in place or with
+            ``preserve_unknown=True`` (see `_stash_unknown_hdf5`); any other save
+            drops it.
     """
     ctx = (
         nullcontext(_hdf5_file)
@@ -12565,19 +12568,27 @@ def read_preview(
         grp = f["preview"]
         if not isinstance(grp, h5py.Group):
             return []
-        raw_version = grp.attrs.get("format_version", 1)
-        version = parse_preview_format_version(raw_version)
-        if version is None or not 1 <= version <= PREVIEW_FORMAT_VERSION:
-            shown = raw_version if version is None else version
-            warnings.warn(
-                f"Skipping the preview frames embedded in "
-                f"{_redact_names(str(labels_path))}: its /preview format_version "
-                f"{shown!r} isn't one this version of sleap-io reads (1 to "
-                f"{PREVIEW_FORMAT_VERSION}). The labels load as usual; upgrade "
-                "sleap-io to read the preview.",
-                UserWarning,
-                stacklevel=_caller_stacklevel(),
-            )
+        version, status = preview_version_status(grp.attrs)
+        if status != "ok":
+            where = _redact_names(str(labels_path))
+            if status == "newer":
+                message = (
+                    f"Skipping the preview frames embedded in {where}: their "
+                    f"/preview format_version {version} is newer than this version "
+                    f"of sleap-io reads ({PREVIEW_FORMAT_VERSION}). The labels load "
+                    "as usual; upgrade sleap-io to read the preview. Saving these "
+                    "labels keeps the preview only in place or with "
+                    "preserve_unknown=True."
+                )
+            else:
+                shown = grp.attrs.get("format_version")
+                message = (
+                    f"Skipping the preview frames embedded in {where}: their "
+                    f"/preview format_version {shown!r} is not a valid version (a "
+                    "whole number from 1). The labels load as usual; saving them "
+                    "drops the preview."
+                )
+            warnings.warn(message, UserWarning, stacklevel=_caller_stacklevel())
             return []
         required = (
             "video",
@@ -12716,7 +12727,9 @@ def _is_known_toplevel_name(name: str) -> bool:
     return name.startswith("video") and name[len("video") :].isdigit()
 
 
-def _stash_unknown_hdf5(source_path: str | None) -> bytes | None:
+def _stash_unknown_hdf5(
+    source_path: str | None, *, unknown: bool = True, newer_preview: bool = False
+) -> bytes | None:
     """Capture top-level HDF5 members not written by sleap-io from a source file.
 
     Used to carry forward unrecognized datasets/groups (e.g. additions made by a
@@ -12726,6 +12739,10 @@ def _stash_unknown_hdf5(source_path: str | None) -> bytes | None:
     Args:
         source_path: Path to the file the labels were loaded from
             (``labels.provenance["filename"]``), or ``None``.
+        unknown: Whether to capture members sleap-io doesn't write.
+        newer_preview: Whether to capture the ``/preview`` group too when it is
+            in a layout newer than this version reads (and so was skipped on
+            load). A preview written by the save replaces it.
 
     Returns:
         An in-memory HDF5 file image (bytes) holding the unknown members, or
@@ -12738,14 +12755,61 @@ def _stash_unknown_hdf5(source_path: str | None) -> bytes | None:
             return None
         buffer = io.BytesIO()
         with h5py.File(source_path, "r") as src, h5py.File(buffer, "w") as mem:
-            unknown = [k for k in src.keys() if not _is_known_toplevel_name(k)]
-            for name in unknown:
+            names = [
+                k for k in src.keys() if unknown and not _is_known_toplevel_name(k)
+            ]
+            if (
+                newer_preview
+                and isinstance(src.get("preview"), h5py.Group)
+                and preview_version_status(src["preview"].attrs)[1] == "newer"
+            ):
+                names.append("preview")
+            for name in names:
                 src.copy(name, mem)
-        return buffer.getvalue() if unknown else None
+        return buffer.getvalue() if names else None
     except (OSError, KeyError):
         # Unreadable/locked/corrupt source: skip carry-over rather than fail the
         # save. Preservation is best-effort.
         return None
+
+
+def _stash_source_members(
+    labels: Labels,
+    labels_path: str | Path,
+    *,
+    preserve_unknown: bool,
+    preview: bool | str | int,
+) -> bytes | None:
+    """Capture what a save carries over from the file the labels came from.
+
+    Args:
+        labels: The labels being saved.
+        labels_path: The file being written.
+        preserve_unknown: Whether to carry members sleap-io doesn't write (see
+            `write_labels`).
+        preview: The save's ``preview`` option. With ``"auto"``, a ``/preview``
+            group in a newer layout (skipped on load) is carried over when saving
+            in place or with ``preserve_unknown=True``.
+
+    Returns:
+        The stash for `_restore_unknown_hdf5`, or ``None``.
+    """
+    source = labels.provenance.get("filename")
+    if not source:
+        return None
+    in_place = False
+    try:
+        in_place = Path(source).resolve() == Path(labels_path).resolve()
+    except (OSError, TypeError, ValueError):
+        pass
+    newer_preview = (preserve_unknown or in_place) and _check_preview_option(preview)[
+        0
+    ] == "auto"
+    if not (preserve_unknown or newer_preview):
+        return None
+    return _stash_unknown_hdf5(
+        source, unknown=preserve_unknown, newer_preview=newer_preview
+    )
 
 
 def _restore_unknown_hdf5(dest_path: str, image: bytes | None) -> None:
@@ -13273,10 +13337,8 @@ def _write_labels_lazy(
 
     # Capture unknown top-level members from the source file, to carry them
     # across the load/save cycle (see write_labels).
-    unknown_stash = (
-        _stash_unknown_hdf5(labels.provenance.get("filename"))
-        if preserve_unknown
-        else None
+    unknown_stash = _stash_source_members(
+        labels, labels_path, preserve_unknown=preserve_unknown, preview=preview
     )
 
     # Write to a temporary file that replaces the target once it is complete, so
@@ -13834,10 +13896,8 @@ def write_labels(
     # Capture unknown top-level members from the source file, so additions made
     # by a newer sleap-io version survive a load/save cycle through this
     # (potentially older) writer.
-    unknown_stash = (
-        _stash_unknown_hdf5(labels.provenance.get("filename"))
-        if preserve_unknown
-        else None
+    unknown_stash = _stash_source_members(
+        labels, labels_path, preserve_unknown=preserve_unknown, preview=preview
     )
 
     # Write to a temporary file that replaces the target once it is complete, so
