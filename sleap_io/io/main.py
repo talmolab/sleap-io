@@ -80,7 +80,12 @@ def load_slp(
             app keeps stale coordinates on hidden nodes) and visible points
             without coordinates become hidden, remaining labeled as absent
             (`PointState.ABSENT`). `True` by default; pass `False` to preserve
-            raw stored legacy points verbatim for lossless round-trips.
+            raw stored legacy points verbatim for lossless round-trips. Labels
+            loaded that way keep the 2.x layout when saved with
+            `slp_version="auto"`: every hidden point with coordinates in them,
+            including ones hidden or added after the load, is taken as a stale
+            position until `Labels.clean_legacy_points()` is called or they are
+            saved as format 3.0.
         legacy_hidden: How hidden points in a file older than SLP format 3.0 are
             read. `"absent"` (the default) keeps them labeled with no location
             (`labeled=True`, `visible=False`, `xy=NaN`, `PointState.ABSENT`) so
@@ -288,11 +293,15 @@ def save_slp(
         slp_version: The layout to write. `"auto"` (the default) writes the SLP
             2.x layout that sleap-io < 0.10 and SLEAP can open, unless the labels
             were loaded from a format 3.0 file or hold content only format 3.0 can
-            store: points marked as not labeled, metadata on instances, frames or
-            bounding boxes, or unknown columns kept from a newer file. It then
-            writes format 3.0 and, unless the labels were loaded from a format 3.0
-            file, warns once (`SlpLayoutWarning`) naming that content. `"v2"`
-            always writes the 2.x layout: unlabeled points follow `unlabeled_as`,
+            store: points marked as not labeled, occluded estimates (hidden points
+            with coordinates; not counted in labels loaded from a file older than
+            3.0 with `clean_legacy_points=False`, whose hidden coordinates are
+            stale positions), metadata on instances, frames or bounding boxes, or
+            unknown columns kept from a newer file. It then writes format 3.0 and,
+            unless the labels were loaded from a format 3.0 file, warns once
+            (`SlpLayoutWarning`) naming that content. `"v2"` always writes the 2.x
+            layout: unlabeled points follow `unlabeled_as`, occluded estimates are
+            written with a warning that loading the file clears them by default,
             and metadata and unknown columns are dropped with a warning. `"v3"`
             always writes format 3.0, which sleap-io < 0.10 and SLEAP can't open.
             The format 3.0 defaults (`set_v3_defaults`) make `"auto"` write

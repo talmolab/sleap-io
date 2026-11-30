@@ -1249,15 +1249,33 @@ The one exception is labels loaded from a file older than 3.0 with
 `clean_legacy_points=False` (`--no-clean-legacy-points`): their hidden points
 hold the file's stale positions, kept as asked, so they don't count as occluded
 estimates and the labels are saved in the 2.x layout again, byte for byte the
-same points. This holds for copies, extracts, splits and lazy loads of such
-labels; `labels.clean_legacy_points()` or a save in format 3.0 ends it.
+same points. The exemption belongs to the labels, not to single points: every
+hidden point with coordinates in them counts as stale, including points hidden
+or added after the load (an estimate set there is written to the 2.x layout and
+cleared when the file is loaded with the defaults). It follows copies, extracts,
+splits, materialized and lazily loaded labels; `merge` keeps the exemption of the
+labels merged into, and labels with no frames yet take it on from labels merged
+into them. A save in the 2.x layout keeps it; `labels.clean_legacy_points()` or
+a save in format 3.0 ends it. New `Labels` built from such labels' frames, and
+labels rebuilt by the dictionary codec (`to_dict` / `from_dict`), don't carry
+it, so their stale positions count as occluded estimates and a default save
+writes format 3.0 with a warning: call `clean_legacy_points()` first if they are
+stale.
 
 !!! note "The rule for other readers and writers"
-    A hidden point (labeled, not visible) with finite coordinates needs format
-    3.0, unless the labels were loaded from a file older than 3.0 without
-    cleaning up its points, whose hidden coordinates are stale positions. When
-    reading, hidden points of a file older than 3.0 lose their coordinates by
-    default; in format 3.0 they keep them.
+    With `slp_version="auto"`, after the earlier rules (format 3.0 defaults on,
+    or labels loaded from or last saved as format 3.0, which give format 3.0),
+    a save writes format 3.0 when the labels hold a hidden point (labeled, not
+    visible) whose x and y are both finite, among user or predicted points, and
+    warns that the 2.x layout can't store it. Labels loaded from a file older
+    than 3.0 without cleaning up its points are exempt as a whole: a flag set at
+    load, kept by copies, extracts, materialized labels and 2.x saves, kept by
+    `merge` from the labels merged into (labels with no frames take it from the
+    labels merged in), and ended by `clean_legacy_points()` or a format 3.0
+    save. Several files written together decide from each file's labels and
+    share the result. An explicit `"v2"` writes such points with a warning.
+    When reading, hidden points of a file older than 3.0 lose their coordinates
+    by default; in format 3.0 they keep them.
 
 When one call writes several files (`LabelsSet.save`, `make_training_splits`,
 `sio split`), they share one layout: format 3.0 if any of them needs it, with

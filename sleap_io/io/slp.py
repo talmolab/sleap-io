@@ -286,8 +286,9 @@ def _remember_saved_layout(labels: Labels, labels_path: str | Path) -> None:
     otherwise get `None`: hidden points with coordinates written by this save are
     what the labels held (occluded estimates of labels built in memory, say), so
     they must not count as an old file's stale positions (see
-    `Labels.clean_legacy_points`). A save in format 3.0 also ends the mark of
-    labels loaded raw from an old file (`clean_legacy_points=False`): their hidden
+    `Labels.clean_legacy_points`). A save in format 3.0 also ends the exemption of
+    labels loaded raw from an old file (`clean_legacy_points=False`, see
+    `_counts_stale_positions`), since it needs a source below 3.0: their hidden
     coordinates are occluded estimates from then on.
 
     Args:
@@ -298,7 +299,6 @@ def _remember_saved_layout(labels: Labels, labels_path: str | Path) -> None:
         written = _file_format_id(f)
     if written is not None and written >= SLP_FORMAT_ID:
         labels._source_format_id = written
-        labels._raw_legacy_points = False
     else:
         source = labels._source_format_id
         labels._source_format_id = (
@@ -329,18 +329,73 @@ def _loaded_as_v3(labels: Labels) -> bool:
     return source is not None and source >= SLP_FORMAT_ID
 
 
+def _point_counts(labels: Labels) -> tuple[int, int]:
+    """Count the points of labels that only format 3.0 stores, in one pass.
+
+    Args:
+        labels: Eager or lazily loaded labels.
+
+    Returns:
+        `(n_unlabeled, n_occluded)`: points marked as not labeled, and occluded
+        estimates as counted by `_count_occluded_points`.
+    """
+    if labels.is_lazy:
+        store = labels._lazy_store
+        tables = [
+            rows
+            for rows in (store.points_data, store.pred_points_data)
+            if rows is not None and len(rows)
+        ]
+        visible = [rows["visible"].astype(bool) for rows in tables]
+        labeled = [rows["labeled"].astype(bool) for rows in tables]
+        located = [np.isfinite(rows["x"]) & np.isfinite(rows["y"]) for rows in tables]
+    else:
+        arrays = [inst.points for inst in labels.instances]
+        visible = [a["visible"] for a in arrays]
+        labeled = [a["labeled"] for a in arrays]
+        located = [a["xy"] for a in arrays]
+        if arrays:
+            visible = [np.concatenate(visible).astype(bool)]
+            labeled = [np.concatenate(labeled).astype(bool)]
+            located = [np.isfinite(np.concatenate(located)).all(axis=1)]
+    if not visible:
+        return 0, 0
+    visible, labeled, located = (np.concatenate(x) for x in (visible, labeled, located))
+    labeled |= visible
+    n_unlabeled = int(np.count_nonzero(~labeled))
+    if _counts_stale_positions(labels):
+        return n_unlabeled, 0
+    return n_unlabeled, int(np.count_nonzero(labeled & ~visible & located))
+
+
+def _counts_stale_positions(labels: Labels) -> bool:
+    """Return whether labels' hidden coordinates are an old file's stale positions.
+
+    True for labels loaded from a file older than 3.0 with
+    `clean_legacy_points=False`, until `Labels.clean_legacy_points` is called or
+    they are saved in format 3.0 (which sets `source_format_id` to 3.0).
+    """
+    if not getattr(labels, "_raw_legacy_points", False):
+        return False
+    source = labels.source_format_id
+    return source is not None and source < SLP_FORMAT_ID
+
+
 def _count_occluded_points(labels: Labels) -> int:
     """Count the occluded estimates in labels: hidden points with coordinates.
 
-    A labeled point that is not visible but has finite coordinates is an occluded
+    A labeled point that is not visible but has finite x and y is an occluded
     estimate (`PointState.OCCLUDED`). The 2.x layout stores its bytes, but a 2.x
     file's hidden coordinates are read back as stale SLEAP GUI positions and
     cleared by default (`clean_legacy_points=True`), so only format 3.0 keeps the
     estimate. User and predicted points both count.
 
     Labels loaded from a file older than 3.0 with `clean_legacy_points=False` count
-    none: their hidden coordinates are the file's stale positions, kept as asked,
-    and saving them again keeps the 2.x layout (see `Labels.source_format_id`).
+    none, whichever point it is, including points hidden or added after the load:
+    the exemption belongs to the labels, not to points. Their hidden coordinates
+    are taken as the file's stale positions, kept as asked, and saving them again
+    keeps the 2.x layout until `Labels.clean_legacy_points` is called or they are
+    saved in format 3.0.
 
     Args:
         labels: Eager or lazily loaded labels.
@@ -349,35 +404,7 @@ def _count_occluded_points(labels: Labels) -> int:
         The number of occluded estimates, or 0 for labels loaded raw from a file
         older than 3.0.
     """
-    if getattr(labels, "_raw_legacy_points", False):
-        source = labels.source_format_id
-        if source is not None and source < SLP_FORMAT_ID:
-            return 0
-    if labels.is_lazy:
-        store = labels._lazy_store
-        tables = [store.points_data, store.pred_points_data]
-        return sum(
-            int(
-                np.count_nonzero(
-                    rows["labeled"]
-                    & ~rows["visible"]
-                    & np.isfinite(rows["x"])
-                    & np.isfinite(rows["y"])
-                )
-            )
-            for rows in tables
-            if rows is not None and len(rows)
-        )
-    return sum(
-        int(
-            np.count_nonzero(
-                (inst.points["labeled"] | inst.points["visible"])
-                & ~inst.points["visible"]
-                & np.isfinite(inst.points["xy"]).all(axis=1)
-            )
-        )
-        for inst in labels.instances
-    )
+    return _point_counts(labels)[1]
 
 
 def _v3_content(labels: Labels) -> list[str]:
@@ -402,10 +429,6 @@ def _v3_content(labels: Labels) -> list[str]:
     reasons = []
     if labels.is_lazy:
         store = labels._lazy_store
-        n_unlabeled = sum(
-            int(np.count_nonzero(~(rows["labeled"] | rows["visible"])))
-            for rows in (store.points_data, store.pred_points_data)
-        )
         bboxes = [b for anns in store._bbox_by_frame.values() for b in anns] + list(
             store._undistributed_bboxes
         )
@@ -435,18 +458,14 @@ def _v3_content(labels: Labels) -> list[str]:
             ):
                 unknown.append(f"/{table}")
     else:
-        n_unlabeled = sum(
-            int(np.count_nonzero(~(inst.points["labeled"] | inst.points["visible"])))
-            for inst in labels.instances
-        )
         has_metadata = any(labels.check_metadata().values())
         unknown = []
         carry = getattr(labels, "_carried_columns", None)
     if carry is not None:
         unknown.extend(f"/{name}" for name in carry.tables)
+    n_unlabeled, n_occluded = _point_counts(labels)
     if n_unlabeled:
         reasons.append(f"{n_unlabeled} point(s) marked as not labeled")
-    n_occluded = _count_occluded_points(labels)
     if n_occluded:
         reasons.append(
             f"{n_occluded} occluded point(s) (hidden, with estimated coordinates)"
@@ -8907,7 +8926,12 @@ def _read_labels_lazy(
             3.0: hidden points lose their stale coordinates and visible points
             without coordinates become hidden, staying labeled as absent
             (`PointState.ABSENT`). `True` by default; pass `False` to preserve
-            raw stored legacy points verbatim for lossless round-trips.
+            raw stored legacy points verbatim for lossless round-trips. Labels
+            loaded that way keep the 2.x layout when saved with
+            `slp_version="auto"`: every hidden point with coordinates in them,
+            including ones hidden or added after the load, is taken as a stale
+            position until `Labels.clean_legacy_points()` is called or they are
+            saved as format 3.0.
         legacy_hidden: How hidden points in a file older than 3.0 are read:
             `"absent"` (the default: `labeled=True`, `visible=False`, `xy=NaN`)
             or `"unlabeled"` (`labeled=False`, `visible=False`, `xy=NaN`).
@@ -11742,7 +11766,12 @@ def read_labels(
             3.0: hidden points lose their stale coordinates and visible points
             without coordinates become hidden, staying labeled as absent
             (`PointState.ABSENT`). `True` by default; pass `False` to preserve
-            raw stored legacy points verbatim for lossless round-trips.
+            raw stored legacy points verbatim for lossless round-trips. Labels
+            loaded that way keep the 2.x layout when saved with
+            `slp_version="auto"`: every hidden point with coordinates in them,
+            including ones hidden or added after the load, is taken as a stale
+            position until `Labels.clean_legacy_points()` is called or they are
+            saved as format 3.0.
         legacy_hidden: How hidden points in a file older than 3.0 are read:
             `"absent"` (the default: `labeled=True`, `visible=False`, `xy=NaN`)
             or `"unlabeled"` (`labeled=False`, `visible=False`, `xy=NaN`).
@@ -13804,15 +13833,17 @@ def write_labels(
         slp_version: The layout to write. `"auto"` (the default) writes the SLP
             2.x layout that sleap-io < 0.10 and SLEAP can open, unless the labels
             were loaded from a format 3.0 file or hold content only format 3.0 can
-            store (points marked as not labeled, metadata on instances, frames or
-            bounding boxes, unknown columns kept from a newer file); see
-            `resolve_slp_version`. `"v2"` always writes the 2.x layout (compound
+            store (points marked as not labeled, occluded estimates, metadata on
+            instances, frames or bounding boxes, unknown columns kept from a newer
+            file); see `resolve_slp_version`. `"v2"` always writes the 2.x layout
+            (compound
             `/points`, `/pred_points`, `/instances` and `/frames` datasets,
             `/negative_frames`, compound ROI, mask, label image, link and session
             tables with their separate string datasets, and the 2.x `format_id`):
-            unlabeled points follow `unlabeled_as`, and metadata and unknown
-            columns are dropped with a warning. `"v3"` always writes SLP format
-            3.0, where every table is a group of columns.
+            unlabeled points follow `unlabeled_as`, occluded estimates are
+            written with a warning that loading the file clears them by default,
+            and metadata and unknown columns are dropped with a warning. `"v3"`
+            always writes SLP format 3.0, where every table is a group of columns.
         preview: Whether to embed lightweight downscaled JPEG preview frame(s) in
             the optional `/preview` HDF5 group for fast out-of-band previews when
             videos are external/linked. One of `"auto"` (default: preserve attached
@@ -13864,6 +13895,8 @@ def write_labels(
         resolve_slp_version(labels, slp_version, legacy_format=legacy_format) == "v2"
     )
     if legacy_format:
+        # Refuse unlabeled points first, so a refused save doesn't warn as well.
+        check_v2_set(labels, unlabeled_as)
         _warn_occluded_points(labels)
 
     # The labels as given: materializing lazy labels below copies their videos.

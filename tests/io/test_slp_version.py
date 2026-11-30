@@ -30,6 +30,7 @@ from sleap_io import (
     load_slp,
     save_slp,
 )
+from sleap_io.codecs.dictionary import from_dict, to_dict
 from sleap_io.io.cli import SLP_SAVE_OPTION_NAMES, cli
 from sleap_io.io.format_defaults import V3_DEFAULTS_ENV
 from sleap_io.io.slp import (
@@ -831,3 +832,126 @@ def test_sio_convert_and_occluded_estimates(tmp_path, slp_legacy_hidden_complete
         )
     assert result.exit_code == 0, result.output
     assert not _is_v3(v2_out)
+
+
+@pytest.mark.parametrize("how", ["hide", "new_instance", "merge"])
+def test_raw_legacy_exemption_covers_points_changed_after_load(
+    tmp_path, slp_legacy_hidden_complete, how
+):
+    """The exemption is per labels: estimates set after a raw load are stale too."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    if how == "hide":
+        inst = raw[0].instances[0]
+        node = int(np.flatnonzero(inst.points["visible"])[0])
+        inst.points["visible"][node] = False  # Keeps its coordinates.
+    elif how == "new_instance":
+        node = 0
+        new = Instance.from_numpy(
+            np.array([[1.0, 2.0], [3.0, 4.0]]), skeleton=raw.skeletons[0]
+        )
+        new.points["visible"][node] = False
+        raw[0].instances.append(new)
+        inst = new
+    else:
+        fresh = Labels(
+            [
+                LabeledFrame(
+                    video=raw.videos[0],
+                    frame_idx=raw[0].frame_idx + 1,
+                    instances=[
+                        Instance.from_numpy(
+                            np.array([[1.0, 2.0], [3.0, 4.0]]),
+                            skeleton=raw.skeletons[0],
+                        )
+                    ],
+                )
+            ]
+        )
+        fresh[0].instances[0].points["visible"][0] = False
+        raw.merge(fresh)
+        node = 0
+        inst = raw.find(raw.videos[0], raw[0].frame_idx + 1)[0].instances[0]
+    assert inst.point_states[node] == PointState.OCCLUDED
+    path = tmp_path / "raw.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(raw, str(path))
+    assert not _is_v3(path)
+    # The estimate is written, but a default load clears it as a stale position.
+    assert PointState.OCCLUDED in [
+        s
+        for lf in load_slp(str(path), clean_legacy_points=False)
+        for i in lf.instances
+        for s in i.point_states
+    ]
+    cleaned = load_slp(str(path))
+    assert PointState.OCCLUDED not in [
+        s for lf in cleaned for i in lf.instances for s in i.point_states
+    ]
+
+
+def test_merge_into_empty_labels_takes_the_raw_legacy_mark(
+    tmp_path, slp_legacy_hidden_complete
+):
+    """Labels with no frames take on the exemption of raw old labels merged in."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    merged = Labels()
+    merged.merge(raw)
+    assert merged.source_format_id == raw.source_format_id
+    path = tmp_path / "merged.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(merged, str(path))
+    assert not _is_v3(path)
+
+    # Labels that already have frames keep their own (in-memory) value, so the
+    # stale positions merged in count as occluded estimates.
+    target = _labels(1)
+    target.merge(raw)
+    assert target.source_format_id is None
+    with pytest.warns(SlpLayoutWarning, match="occluded"):
+        save_slp(target, str(tmp_path / "target.slp"))
+
+    # Cleaned old labels carry no exemption into empty labels.
+    empty = Labels()
+    empty.merge(load_slp(slp_legacy_hidden_complete))
+    assert empty.source_format_id is None
+
+
+@pytest.mark.parametrize("rebuild", ["frames", "dict"])
+def test_rebuilt_raw_legacy_labels_lose_the_exemption(
+    tmp_path, slp_legacy_hidden_complete, rebuild
+):
+    """New labels from raw old labels' frames, or the dict codec, count estimates."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    if rebuild == "frames":
+        rebuilt = Labels(raw.labeled_frames)
+    else:
+        rebuilt = from_dict(to_dict(raw))
+    assert rebuilt.source_format_id is None
+    path = tmp_path / "rebuilt.slp"
+    with pytest.warns(SlpLayoutWarning, match="occluded"):
+        save_slp(rebuilt, str(path))
+    assert _is_v3(path)
+    # Cleaning first keeps the 2.x layout.
+    raw.clean_legacy_points()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(Labels(raw.labeled_frames), str(tmp_path / "cleaned.slp"))
+    assert not _is_v3(tmp_path / "cleaned.slp")
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_explicit_v2_refuses_unlabeled_points_before_warning(tmp_path, lazy):
+    """A `v2` save refused for unlabeled points doesn't warn about estimates."""
+    labels = _with_unlabeled(_occluded_labels())
+    if lazy:
+        through = tmp_path / "through.slp"
+        save_slp(labels, str(through), slp_version="v3")
+        labels = load_slp(str(through), lazy=True)
+    path = tmp_path / "refused.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match="unlabeled"):
+            save_slp(labels, str(path), slp_version="v2")
+    assert not path.exists()
