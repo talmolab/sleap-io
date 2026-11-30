@@ -24,11 +24,13 @@ from sleap_io import (
     LabeledFrame,
     Labels,
     LabelsSet,
+    PredictedInstance,
     Skeleton,
     Video,
     load_slp,
     save_slp,
 )
+from sleap_io.codecs.dictionary import from_dict, to_dict
 from sleap_io.io.cli import SLP_SAVE_OPTION_NAMES, cli
 from sleap_io.io.format_defaults import V3_DEFAULTS_ENV
 from sleap_io.io.slp import (
@@ -37,6 +39,7 @@ from sleap_io.io.slp import (
     merge_label_images,
     resolve_slp_version,
 )
+from sleap_io.model.instance import PointState
 from sleap_io.model.label_image import UserLabelImage
 
 
@@ -64,7 +67,7 @@ def _is_v3(path) -> bool:
 
 
 def _labels(n_frames: int = 2) -> Labels:
-    """Labels that the 2.x layout stores: hidden points keep their coordinates."""
+    """Labels that the 2.x layout stores: a hidden point with no coordinates."""
     skeleton = Skeleton(["a", "b", "c"])
     video = Video("video.mp4", open_backend=False)
     frames = []
@@ -72,7 +75,8 @@ def _labels(n_frames: int = 2) -> Labels:
         inst = Instance.from_numpy(
             np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]) + i, skeleton=skeleton
         )
-        inst.points["visible"][1] = False  # Hidden, with coordinates.
+        inst.points["visible"][1] = False  # Hidden, with no location (absent).
+        inst.points["xy"][1] = np.nan
         frames.append(LabeledFrame(video=video, frame_idx=i, instances=[inst]))
     return Labels(frames)
 
@@ -81,6 +85,11 @@ def _with_unlabeled(labels: Labels) -> Labels:
     inst = labels[0].instances[0]
     inst.points["labeled"][2] = False
     inst.points["visible"][2] = False
+    return labels
+
+
+def _with_occluded(labels: Labels) -> Labels:
+    labels[0].instances[0].points["xy"][1] = [3.0, 4.0]  # Hidden, with coordinates.
     return labels
 
 
@@ -108,17 +117,17 @@ def test_new_labels_are_saved_in_the_2x_layout(tmp_path):
         warnings.simplefilter("error")
         save_slp(_labels(), str(path))
     assert not _is_v3(path)
-    # The 2.x layout stores hidden points with their coordinates.
     with h5py.File(path, "r") as f:
         points = f["points"][()]
     assert not points["visible"][1]
-    assert (points["x"][1], points["y"][1]) == (3.0, 4.0)
+    assert np.isnan(points["x"][1]) and np.isnan(points["y"][1])
 
 
 @pytest.mark.parametrize(
     "make, reason",
     [
         (_with_unlabeled, "1 point(s) marked as not labeled"),
+        (_with_occluded, "1 occluded point(s)"),
         (_with_metadata, "metadata on instances, frames or bounding boxes"),
     ],
 )
@@ -643,3 +652,306 @@ def test_preserve_unknown_and_save_embedding_vectors(tmp_path):
         assert "custom_future_group" in f
         np.testing.assert_array_equal(f["custom_future_group"][()], [7, 8, 9])
         assert "embeddings" in f
+
+
+# --- Occluded estimates -------------------------------------------------------
+
+
+def _occluded_labels() -> Labels:
+    """Labels built in memory with an occluded user point and predicted point."""
+    labels = _with_occluded(_labels(1))
+    skeleton = labels.skeletons[0]
+    pred = PredictedInstance.from_numpy(
+        np.array([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]),
+        skeleton=skeleton,
+        point_scores=np.array([0.9, 0.2, 0.8]),
+        score=0.5,
+    )
+    pred.points["visible"][1] = False  # Hidden, with an estimated position.
+    labels[0].instances.append(pred)
+    return labels
+
+
+def _states(labels: Labels) -> list[list[int]]:
+    return [list(inst.point_states) for inst in labels[0].instances]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_occluded_estimates_survive_the_default_round_trip(tmp_path, lazy):
+    """A default save of occluded estimates writes format 3.0, which keeps them."""
+    labels = _occluded_labels()
+    path = tmp_path / "occluded.slp"
+    with pytest.warns(SlpLayoutWarning, match="2 occluded point"):
+        save_slp(labels, str(path))
+    assert _is_v3(path)
+    loaded = load_slp(str(path), lazy=lazy)
+    assert _states(loaded) == _states(labels)
+    assert _states(loaded)[0][1] == PointState.OCCLUDED
+    assert _states(loaded)[1][1] == PointState.OCCLUDED
+    np.testing.assert_array_equal(
+        loaded[0].instances[0].points["xy"][1], labels[0].instances[0].points["xy"][1]
+    )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_explicit_v2_writes_occluded_estimates_with_a_warning(tmp_path, lazy):
+    """`slp_version="v2"` writes the coordinates and warns they read back absent."""
+    labels = _occluded_labels()
+    if lazy:
+        through = tmp_path / "through.slp"
+        save_slp(labels, str(through), slp_version="v3")
+        labels = load_slp(str(through), lazy=True)
+    path = tmp_path / "v2.slp"
+    with pytest.warns(UserWarning, match="2 occluded point") as record:
+        save_slp(labels, str(path), slp_version="v2")
+    assert not any(w.category is SlpLayoutWarning for w in record)
+    assert not _is_v3(path)
+    raw = load_slp(str(path), clean_legacy_points=False)
+    assert _states(raw)[0][1] == PointState.OCCLUDED
+    np.testing.assert_array_equal(raw[0].instances[0].points["xy"][1], [3.0, 4.0])
+    assert _states(load_slp(str(path)))[0][1] == PointState.ABSENT
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_raw_legacy_labels_keep_the_2x_layout(
+    tmp_path, slp_legacy_hidden_complete, lazy
+):
+    """Stale hidden coordinates of an old file loaded raw don't force format 3.0."""
+    raw = load_slp(slp_legacy_hidden_complete, lazy=lazy, clean_legacy_points=False)
+    expected = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    # The fixture has a hidden point with stale coordinates.
+    assert PointState.OCCLUDED in _states(expected)[0]
+    derived = [raw, raw.copy(), raw.extract([0])]
+    if lazy:
+        derived.append(raw.materialize())
+    for i, labels in enumerate(derived):
+        path = tmp_path / f"out{i}.slp"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            save_slp(labels, str(path))
+            # The next save keeps the layout just written.
+            save_slp(labels, str(tmp_path / f"again{i}.slp"))
+        assert not _is_v3(path), i
+        assert not _is_v3(tmp_path / f"again{i}.slp"), i
+        back = load_slp(str(path), clean_legacy_points=False)
+        for got, want in zip(back[0].instances, expected[0].instances):
+            np.testing.assert_array_equal(got.points["xy"], want.points["xy"])
+            np.testing.assert_array_equal(got.points["visible"], want.points["visible"])
+
+
+def test_cleaning_raw_legacy_labels_ends_the_exception(
+    tmp_path, slp_legacy_hidden_complete
+):
+    """Once cleaned, an occluded estimate set on old labels needs format 3.0."""
+    for labels in (
+        load_slp(slp_legacy_hidden_complete),
+        load_slp(slp_legacy_hidden_complete, clean_legacy_points=False),
+    ):
+        labels.clean_legacy_points()
+        inst = labels[0].instances[0]
+        assert inst.point_states[1] == PointState.ABSENT
+        inst.points["xy"][1] = [1.5, 2.5]  # A new occluded estimate.
+        path = tmp_path / "estimated.slp"
+        with pytest.warns(SlpLayoutWarning, match="1 occluded point"):
+            save_slp(labels, str(path))
+        assert _is_v3(path)
+        assert load_slp(str(path))[0].instances[0].point_states[1] == (
+            PointState.OCCLUDED
+        )
+
+
+def test_raw_legacy_labels_saved_as_3_0_keep_stale_positions(
+    tmp_path, slp_legacy_hidden_complete
+):
+    """Saved as format 3.0, raw old labels' stale positions become estimates."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    path = tmp_path / "v3.slp"
+    save_slp(raw, str(path), slp_version="v3")
+    assert raw.source_format_id == 3.0
+    assert load_slp(str(path))[0].instances[0].point_states[1] == (PointState.OCCLUDED)
+
+
+def test_resolve_slp_version_counts_occluded_estimates_per_labels(
+    slp_legacy_hidden_complete,
+):
+    """In a set, raw old labels don't count, but other labels' estimates do."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert resolve_slp_version([raw, _labels()]) == "v2"
+    with pytest.warns(SlpLayoutWarning, match="occluded"):
+        assert resolve_slp_version([raw, _with_occluded(_labels())]) == "v3"
+
+
+def test_sio_convert_and_occluded_estimates(tmp_path, slp_legacy_hidden_complete):
+    """`sio convert` follows the rule: raw old files stay 2.x, estimates need 3.0."""
+    expected = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+
+    raw_out = tmp_path / "raw.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SlpLayoutWarning)
+        result = CliRunner().invoke(
+            cli,
+            [
+                "convert",
+                slp_legacy_hidden_complete,
+                "-o",
+                str(raw_out),
+                "--no-clean-legacy-points",
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    assert not _is_v3(raw_out)
+    back = load_slp(str(raw_out), clean_legacy_points=False)
+    np.testing.assert_array_equal(
+        back[0].instances[0].points["xy"], expected[0].instances[0].points["xy"]
+    )
+
+    clean_out = tmp_path / "clean.slp"
+    result = CliRunner().invoke(
+        cli, ["convert", slp_legacy_hidden_complete, "-o", str(clean_out)]
+    )
+    assert result.exit_code == 0, result.output
+    assert not _is_v3(clean_out)
+    assert load_slp(str(clean_out))[0].instances[0].point_states[1] == (
+        PointState.ABSENT
+    )
+
+    src = tmp_path / "estimates.slp"
+    save_slp(_occluded_labels(), str(src), slp_version="v3")
+    v3_out = tmp_path / "estimates_out.slp"
+    result = CliRunner().invoke(cli, ["convert", str(src), "-o", str(v3_out)])
+    assert result.exit_code == 0, result.output
+    assert _is_v3(v3_out)
+    assert _states(load_slp(str(v3_out)))[0][1] == PointState.OCCLUDED
+
+    v2_out = tmp_path / "estimates_v2.slp"
+    with pytest.warns(UserWarning, match="occluded point"):
+        result = CliRunner().invoke(
+            cli, ["convert", str(src), "-o", str(v2_out), "--slp-version", "v2"]
+        )
+    assert result.exit_code == 0, result.output
+    assert not _is_v3(v2_out)
+
+
+@pytest.mark.parametrize("how", ["hide", "new_instance", "merge"])
+def test_raw_legacy_exemption_covers_points_changed_after_load(
+    tmp_path, slp_legacy_hidden_complete, how
+):
+    """The exemption is per labels: estimates set after a raw load are stale too."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    if how == "hide":
+        inst = raw[0].instances[0]
+        node = int(np.flatnonzero(inst.points["visible"])[0])
+        inst.points["visible"][node] = False  # Keeps its coordinates.
+    elif how == "new_instance":
+        node = 0
+        new = Instance.from_numpy(
+            np.array([[1.0, 2.0], [3.0, 4.0]]), skeleton=raw.skeletons[0]
+        )
+        new.points["visible"][node] = False
+        raw[0].instances.append(new)
+        inst = new
+    else:
+        fresh = Labels(
+            [
+                LabeledFrame(
+                    video=raw.videos[0],
+                    frame_idx=raw[0].frame_idx + 1,
+                    instances=[
+                        Instance.from_numpy(
+                            np.array([[1.0, 2.0], [3.0, 4.0]]),
+                            skeleton=raw.skeletons[0],
+                        )
+                    ],
+                )
+            ]
+        )
+        fresh[0].instances[0].points["visible"][0] = False
+        raw.merge(fresh)
+        node = 0
+        inst = raw.find(raw.videos[0], raw[0].frame_idx + 1)[0].instances[0]
+    assert inst.point_states[node] == PointState.OCCLUDED
+    path = tmp_path / "raw.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(raw, str(path))
+    assert not _is_v3(path)
+    # The estimate is written, but a default load clears it as a stale position.
+    assert PointState.OCCLUDED in [
+        s
+        for lf in load_slp(str(path), clean_legacy_points=False)
+        for i in lf.instances
+        for s in i.point_states
+    ]
+    cleaned = load_slp(str(path))
+    assert PointState.OCCLUDED not in [
+        s for lf in cleaned for i in lf.instances for s in i.point_states
+    ]
+
+
+def test_merge_into_empty_labels_takes_the_raw_legacy_mark(
+    tmp_path, slp_legacy_hidden_complete
+):
+    """Labels with no frames take on the exemption of raw old labels merged in."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    merged = Labels()
+    merged.merge(raw)
+    assert merged.source_format_id == raw.source_format_id
+    path = tmp_path / "merged.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(merged, str(path))
+    assert not _is_v3(path)
+
+    # Labels that already have frames keep their own (in-memory) value, so the
+    # stale positions merged in count as occluded estimates.
+    target = _labels(1)
+    target.merge(raw)
+    assert target.source_format_id is None
+    with pytest.warns(SlpLayoutWarning, match="occluded"):
+        save_slp(target, str(tmp_path / "target.slp"))
+
+    # Cleaned old labels carry no exemption into empty labels.
+    empty = Labels()
+    empty.merge(load_slp(slp_legacy_hidden_complete))
+    assert empty.source_format_id is None
+
+
+@pytest.mark.parametrize("rebuild", ["frames", "dict"])
+def test_rebuilt_raw_legacy_labels_lose_the_exemption(
+    tmp_path, slp_legacy_hidden_complete, rebuild
+):
+    """New labels from raw old labels' frames, or the dict codec, count estimates."""
+    raw = load_slp(slp_legacy_hidden_complete, clean_legacy_points=False)
+    if rebuild == "frames":
+        rebuilt = Labels(raw.labeled_frames)
+    else:
+        rebuilt = from_dict(to_dict(raw))
+    assert rebuilt.source_format_id is None
+    path = tmp_path / "rebuilt.slp"
+    with pytest.warns(SlpLayoutWarning, match="occluded"):
+        save_slp(rebuilt, str(path))
+    assert _is_v3(path)
+    # Cleaning first keeps the 2.x layout.
+    raw.clean_legacy_points()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(Labels(raw.labeled_frames), str(tmp_path / "cleaned.slp"))
+    assert not _is_v3(tmp_path / "cleaned.slp")
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_explicit_v2_refuses_unlabeled_points_before_warning(tmp_path, lazy):
+    """A `v2` save refused for unlabeled points doesn't warn about estimates."""
+    labels = _with_unlabeled(_occluded_labels())
+    if lazy:
+        through = tmp_path / "through.slp"
+        save_slp(labels, str(through), slp_version="v3")
+        labels = load_slp(str(through), lazy=True)
+    path = tmp_path / "refused.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match="unlabeled"):
+            save_slp(labels, str(path), slp_version="v2")
+    assert not path.exists()

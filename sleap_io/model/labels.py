@@ -259,6 +259,16 @@ class Labels:
         default=None, init=False, repr=False, eq=False, hash=False
     )
 
+    # Whether these labels were loaded from an SLP file older than 3.0 without
+    # cleaning up its points (`clean_legacy_points=False`), so hidden points with
+    # coordinates hold the file's stale positions rather than occluded estimates. A
+    # save with `slp_version="auto"` then keeps the 2.x layout for them (see
+    # `sleap_io.io.slp._count_occluded_points`). Kept by `copy`, `extract` and
+    # `materialize`; cleared by `clean_legacy_points`.
+    _raw_legacy_points: bool = field(
+        default=False, init=False, repr=False, eq=False, hash=False
+    )
+
     # Frame index: (id(video), frame_idx) -> LabeledFrame. Rebuilt on demand.
     _frame_index: "dict[tuple[int, int], LabeledFrame] | None" = field(
         default=None, init=False, repr=False, eq=False
@@ -567,6 +577,9 @@ class Labels:
             materialized, replaced=copied_rois
         )
         materialized_labels._source_format_id = getattr(self, "_source_format_id", None)
+        materialized_labels._raw_legacy_points = getattr(
+            self, "_raw_legacy_points", False
+        )
         return materialized_labels
 
     @property
@@ -582,10 +595,23 @@ class Labels:
         It follows the labels through `copy`, `extract` (and so `split` and
         `make_training_splits`) and `materialize`. `merge` keeps the value of the
         labels merged into, whatever the other labels came from, so clean up each
-        old file before merging it into other labels. New `Labels` built from the
-        frames of loaded labels start with `None`. A save in format 3.0 sets it to
-        3.0; a save in the 2.x layout keeps a value below 3.0 and otherwise leaves
-        `None`, so labels built in memory are never taken for an old file.
+        old file before merging it into other labels; labels with no frames yet
+        take on the value of labels loaded with `clean_legacy_points=False` merged
+        into them. New `Labels` built from the frames of loaded labels, and labels
+        rebuilt by the dictionary codec (`to_dict` / `from_dict`), start with
+        `None`. A save in format 3.0 sets it to 3.0; a save in the 2.x layout
+        keeps a value below 3.0 and otherwise leaves `None`, so labels built in
+        memory are never taken for an old file.
+
+        Labels loaded from an old file with `clean_legacy_points=False` also carry
+        a mark, following them the same way, under which a save with
+        `slp_version="auto"` takes every hidden point with coordinates as a stale
+        position and keeps the 2.x layout, including points hidden or added after
+        the load. The mark ends with `clean_legacy_points()` or a save in format
+        3.0. Where it is lost (new `Labels` built from their frames, the
+        dictionary codec), those stale positions count as occluded estimates and a
+        default save writes format 3.0 with a warning: call
+        `clean_legacy_points()` first if they are stale.
         """
         return getattr(self, "_source_format_id", None)
 
@@ -616,7 +642,13 @@ class Labels:
         hidden positions, which then read as occluded estimates for good, so clean
         up first if they are stale. And an occluded estimate saved in the 2.x
         layout can't be told from a stale position when the file is read back, so
-        this clears it; save as format 3.0 to keep occluded estimates.
+        this clears it. A save with `slp_version="auto"` therefore writes labels
+        holding occluded estimates in format 3.0, except labels loaded from an old
+        file with `clean_legacy_points=False` (until this is called), whose hidden
+        coordinates are the file's stale positions and stay in the 2.x layout.
+        That exemption covers every hidden point with coordinates in those
+        labels, including ones hidden or added after the load, until this is
+        called (see `source_format_id`).
 
         After a `merge`, every instance is cleaned or not by the value of the labels
         merged into (see `source_format_id`).
@@ -644,6 +676,7 @@ class Labels:
         source = self.source_format_id
         if source is None or source >= 3.0:
             return 0
+        self._raw_legacy_points = False
         unlabel_hidden = legacy_hidden == "unlabeled"
         changed = 0
         if self.is_lazy:
@@ -1145,6 +1178,7 @@ class Labels:
                 lazy_store=new_store,
             )
             labels_copy._source_format_id = getattr(self, "_source_format_id", None)
+            labels_copy._raw_legacy_points = getattr(self, "_raw_legacy_points", False)
         else:
             # __getstate__ excludes _label_image_file (h5py can't be deepcopied)
             labels_copy = deepcopy(self)
@@ -3442,6 +3476,7 @@ class Labels:
         labels._carried_columns = self._carried_columns
         # A subset of a format 3.0 file is saved in format 3.0 too.
         labels._source_format_id = getattr(self, "_source_format_id", None)
+        labels._raw_legacy_points = getattr(self, "_raw_legacy_points", False)
 
         return labels
 
@@ -4168,6 +4203,17 @@ class Labels:
         """
         self._check_not_lazy("merge")
 
+        # Labels with no frames yet take on the mark of labels loaded raw from an
+        # old file (see `source_format_id`) when those are merged in, so the stale
+        # hidden positions they then hold aren't saved as occluded estimates.
+        other_source = other.source_format_id
+        adopt_raw_legacy = (
+            len(self.labeled_frames) == 0
+            and getattr(other, "_raw_legacy_points", False)
+            and other_source is not None
+            and other_source < 3.0
+        )
+
         # Normalize the source's own event catalogs before building the merge maps.
         # ``_collect_events`` registers each event's video / subject / target / type
         # into ``other``'s videos / tracks / identities / event_types. It is a no-op
@@ -4762,6 +4808,9 @@ class Labels:
         if progress_callback:
             progress_callback(total_frames, total_frames, "Merge complete")
 
+        if adopt_raw_legacy:
+            self._source_format_id = other_source
+            self._raw_legacy_points = True
         return result
 
     def _warn_track_name_divergence(

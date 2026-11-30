@@ -46,6 +46,14 @@ This is a deliberate exception to the rule that helpers which hide a node clear
 its coordinates (see [Rule 2](model/poses.md#point-flags-and-states)). Points
 that were unlabeled, or had no location, are left as they were.
 
+Only SLP format 3.0 stores these occluded estimates (the 2.x layout can't tell
+them from stale positions, see [Which layout a save writes](formats/slp.md#which-layout-a-save-writes)),
+so saving transformed labels with a point outside the frame writes format 3.0
+by default, with a `SlpLayoutWarning`, even when the source was a 2.x file. That
+includes `sio transform` and `transform_labels` with embedded videos. Pass
+`slp_version="v2"` (`--slp-version v2`) to keep the 2.x layout: the coordinates
+are written, but loading that file reads those points as absent by default.
+
 Exporters that write occluded estimates keep these coordinates too: COCO and
 Ultralytics ternary export write them as `v=1` with coordinates outside the
 image. To drop them instead, clear them after transforming, for example with

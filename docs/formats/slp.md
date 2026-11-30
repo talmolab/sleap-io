@@ -1258,9 +1258,11 @@ merging it into other labels.
 Two limits come with the 2.x layout. Labels from an old file loaded with
 `clean_legacy_points=False` and saved as format 3.0 keep their stale hidden
 positions, which then read as occluded estimates for good, so clean up first if
-they are stale. And an occluded estimate saved in the 2.x layout can't be told
-from a stale position when the file is read back, so the default clean-up clears
-it: save as format 3.0 to keep occluded estimates.
+they are stale. And an occluded estimate can't be told from a stale position in
+a 2.x file, so a save with `slp_version="auto"` writes labels holding one in
+format 3.0 (see [Which layout a save writes](#which-layout-a-save-writes)); an
+explicit `slp_version="v2"` writes it with a warning, and loading that file
+clears it by default.
 
 ### Which layout a save writes
 
@@ -1284,14 +1286,49 @@ With `"auto"`, a save writes format 3.0 when:
    never changes layout without being asked to (copies, extracts and splits of
    such labels count as loaded from it); or
 3. the labels hold something only format 3.0 can store: points marked as not
-   labeled (`labeled=False`), metadata on instances, frames or bounding boxes
-   (see [Record Metadata](#record-metadata)), or unknown columns kept from a file
-   written by a newer sleap-io. The save then warns once
+   labeled (`labeled=False`), occluded estimates (hidden points with
+   coordinates, `PointState.OCCLUDED`), metadata on instances, frames or
+   bounding boxes (see [Record Metadata](#record-metadata)), or unknown columns
+   kept from a file written by a newer sleap-io. The save then warns once
    (`sio.SlpLayoutWarning`), naming what forced it.
 
-Hidden points that keep their coordinates don't need format 3.0: the 2.x layout
-has always stored them. COCO and Ultralytics imports that read `v=0` keypoints as
-not labeled, and merges that mark new nodes as not labeled, do need it.
+Occluded estimates need format 3.0 because a reader can't tell them from the
+stale positions the SLEAP GUI leaves on hidden nodes in 2.x files, which loading
+clears by default (see [Files before 3.0](#files-before-30)). COCO and
+Ultralytics imports that read `v=1` keypoints as occluded or `v=0` keypoints as
+not labeled, and merges that mark new nodes as not labeled, need it too.
+
+The one exception is labels loaded from a file older than 3.0 with
+`clean_legacy_points=False` (`--no-clean-legacy-points`): their hidden points
+hold the file's stale positions, kept as asked, so they don't count as occluded
+estimates and the labels are saved in the 2.x layout again, byte for byte the
+same points. The exemption belongs to the labels, not to single points: every
+hidden point with coordinates in them counts as stale, including points hidden
+or added after the load (an estimate set there is written to the 2.x layout and
+cleared when the file is loaded with the defaults). It follows copies, extracts,
+splits, materialized and lazily loaded labels; `merge` keeps the exemption of the
+labels merged into, and labels with no frames yet take it on from labels merged
+into them. A save in the 2.x layout keeps it; `labels.clean_legacy_points()` or
+a save in format 3.0 ends it. New `Labels` built from such labels' frames, and
+labels rebuilt by the dictionary codec (`to_dict` / `from_dict`), don't carry
+it, so their stale positions count as occluded estimates and a default save
+writes format 3.0 with a warning: call `clean_legacy_points()` first if they are
+stale.
+
+!!! note "The rule for other readers and writers"
+    With `slp_version="auto"`, after the earlier rules (format 3.0 defaults on,
+    or labels loaded from or last saved as format 3.0, which give format 3.0),
+    a save writes format 3.0 when the labels hold a hidden point (labeled, not
+    visible) whose x and y are both finite, among user or predicted points, and
+    warns that the 2.x layout can't store it. Labels loaded from a file older
+    than 3.0 without cleaning up its points are exempt as a whole: a flag set at
+    load, kept by copies, extracts, materialized labels and 2.x saves, kept by
+    `merge` from the labels merged into (labels with no frames take it from the
+    labels merged in), and ended by `clean_legacy_points()` or a format 3.0
+    save. Several files written together decide from each file's labels and
+    share the result. An explicit `"v2"` writes such points with a warning.
+    When reading, hidden points of a file older than 3.0 lose their coordinates
+    by default; in format 3.0 they keep them.
 
 When one call writes several files (`LabelsSet.save`, `make_training_splits`,
 `sio split`), they share one layout: format 3.0 if any of them needs it, with
@@ -1321,7 +1358,9 @@ Content the 2.x layout can't store is handled as follows:
   `unlabeled_as="absent"` (`--unlabeled-as absent`) saves them as hidden points
   with no location (labeled, not visible, NaN coordinates), with a warning;
 * metadata and unknown columns are dropped, with a warning;
-* hidden points keep whatever coordinates they hold.
+* hidden points keep whatever coordinates they hold. Occluded estimates (outside
+  labels loaded raw from a file older than 3.0) are written with a warning,
+  since loading the file clears them by default.
 
 **The format 3.0 defaults.** `sio.set_v3_defaults(True)`, the context manager
 `with sio.v3_defaults(): ...`, or the environment variable
