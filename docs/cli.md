@@ -649,7 +649,7 @@ sio convert spots.csv -o labels.slp --from trackmate
 | `--preview` | Store downscaled JPEG preview frame(s) in `/preview`: `auto`, `none`/`false`/`0`, `true`, or a positive integer count (SLP output only) |
 | `--save-embedding-vectors/--no-save-embedding-vectors` | Save appearance embedding vectors (`/embeddings`) in output (SLP and `analysis_h5` output only) |
 | `--preserve-unknown` | Carry over unrecognized top-level HDF5 groups/datasets from source SLP (SLP output only) |
-| `--clean-legacy-points` | Clear stale coordinates on hidden points and unmark visible NaN points when reading SLP `< 3.0` files (`slp` input only) |
+| `--clean-legacy-points/--no-clean-legacy-points` | When reading SLP `< 3.0` files, clear stale coordinates on hidden points and hide visible points without coordinates (default: clean, as `load_slp` does). `--no-clean-legacy-points` keeps the points as stored (`slp` input only; passing either form with other input is an error) |
 | `--visibility-encoding` | Keypoint visibility encoding for `coco` and `ultralytics` input or output. Input: `legacy` (default), `ternary`, `binary`, or `auto`. Output: `ternary` (default) or `binary` |
 | `--v0-as` | How to read `v=0` keypoints with the ternary or binary encoding: `unlabeled` or `absent` (coco and ultralytics input only) |
 | `--keep-metadata/--no-keep-metadata` | Keep COCO annotation/image fields (`ids`, `iscrowd`, `area`, file names) as record metadata (`coco` input only) |

@@ -13975,11 +13975,33 @@ def test_fix_clean_legacy_points(tmp_path):
     assert bool(clean_inst.points["visible"][2]) is False
 
 
-def test_convert_clean_legacy_points(tmp_path, coco_binary_encoded):
-    """`sio convert --clean-legacy-points` cleans SLP < 3.0 and rejects non-SLP."""
+@pytest.mark.parametrize("flag", [[], ["--clean-legacy-points"]])
+def test_convert_clean_legacy_points(tmp_path, flag):
+    """`sio convert` cleans SLP < 3.0 points by default and with the flag."""
     src = tmp_path / "legacy.slp"
     _make_legacy_stale_slp(src)
     out = tmp_path / "clean.slp"
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        ["convert", str(src), "-o", str(out), "--slp-version", "v3", *flag],
+    )
+    assert res.exit_code == 0, res.output
+    inst = load_slp(str(out))[0].instances[0]
+    # Stale hidden coordinates cleared; visible NaN point hidden.
+    assert np.all(np.isnan(inst.points["xy"][1]))
+    assert bool(inst.points["visible"][1]) is False
+    assert bool(inst.points["visible"][2]) is False
+    np.testing.assert_allclose(inst.points["xy"][0], [10.0, 20.0])
+
+
+@pytest.mark.parametrize("slp_version", ["v2", "v3"])
+def test_convert_no_clean_legacy_points_preserves_raw(tmp_path, slp_version):
+    """`sio convert --no-clean-legacy-points` keeps SLP < 3.0 points as stored."""
+    src = tmp_path / "legacy.slp"
+    _make_legacy_stale_slp(src)
+    out = tmp_path / f"raw_{slp_version}.slp"
 
     runner = CliRunner()
     res = runner.invoke(
@@ -13989,18 +14011,26 @@ def test_convert_clean_legacy_points(tmp_path, coco_binary_encoded):
             str(src),
             "-o",
             str(out),
-            "--clean-legacy-points",
+            "--no-clean-legacy-points",
             "--slp-version",
-            "v3",
+            slp_version,
         ],
     )
     assert res.exit_code == 0, res.output
-    inst = load_slp(str(out))[0].instances[0]
-    assert np.all(np.isnan(inst.points["xy"][1]))
-    assert bool(inst.points["visible"][2]) is False
+    # Read the output raw too, so a 2.x output is not cleaned on reload.
+    inst = load_slp(str(out), clean_legacy_points=False)[0].instances[0]
+    np.testing.assert_allclose(inst.points["xy"][1], [30.0, 40.0])
+    assert bool(inst.points["visible"][1]) is False
+    assert bool(inst.points["visible"][2]) is True
 
-    # Rejected on non-SLP input.
-    res_err = runner.invoke(
+
+@pytest.mark.parametrize("flag", ["--clean-legacy-points", "--no-clean-legacy-points"])
+def test_convert_clean_legacy_points_rejects_non_slp(
+    tmp_path, coco_binary_encoded, flag
+):
+    """Either form of the legacy-points flag is rejected for non-SLP input."""
+    runner = CliRunner()
+    res = runner.invoke(
         cli,
         [
             "convert",
@@ -14009,13 +14039,36 @@ def test_convert_clean_legacy_points(tmp_path, coco_binary_encoded):
             "coco",
             "-o",
             str(tmp_path / "bad.slp"),
-            "--clean-legacy-points",
+            flag,
         ],
     )
-    assert res_err.exit_code != 0
-    assert "--clean-legacy-points is only valid for slp input" in _strip_ansi(
-        res_err.output
+    assert res.exit_code != 0
+    assert (
+        "--clean-legacy-points/--no-clean-legacy-points is only valid for slp input"
+        in _strip_ansi(res.output)
     )
+    assert not (tmp_path / "bad.slp").exists()
+
+
+def test_convert_non_slp_without_clean_legacy_points_flag(
+    tmp_path, coco_binary_encoded
+):
+    """Non-SLP input converts when the legacy-points flag is not given."""
+    out = tmp_path / "from_coco.slp"
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        [
+            "convert",
+            f"{coco_binary_encoded}/annotations.json",
+            "--from",
+            "coco",
+            "-o",
+            str(out),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert len(load_slp(str(out))) > 0
 
 
 def test_convert_coco_keep_metadata(tmp_path, coco_binary_encoded, slp_typical):
