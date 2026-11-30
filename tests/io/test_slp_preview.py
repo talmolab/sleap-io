@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
+import tomllib
 import warnings
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -22,6 +25,7 @@ from sleap_io.model.preview import (
     DEFAULT_PREVIEW_MAX_SIZE,
     PREVIEW_FORMAT_VERSION,
     PreviewFrame,
+    parse_preview_format_version,
 )
 from sleap_io.model.skeleton import Skeleton
 from sleap_io.model.video import Video
@@ -329,3 +333,158 @@ def test_preview_excluded_from_labels_equality():
         ],
     )
     assert a == b
+
+
+def _save_with_preview(path):
+    """Save labels with one preview frame and return them."""
+    video = Video(filename="fake.mp4", open_backend=False)
+    labels = Labels(
+        labeled_frames=[LabeledFrame(video=video, frame_idx=0)],
+        preview_frames=[
+            PreviewFrame.from_image(video, 0, np.zeros((16, 16, 3), dtype=np.uint8))
+        ],
+    )
+    labels.save(path)
+    return labels
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (np.int64(1), 1),
+        (np.int32(2), 2),
+        (np.float64(1.0), 1),
+        (np.array([1.0]), 1),
+        (np.float64(1.5), None),
+        (b"1", None),
+        ("1", None),
+        (np.bool_(True), None),
+        (np.array([1, 2]), None),
+    ],
+)
+def test_parse_preview_format_version(value, expected):
+    """Whole numbers of any numeric type parse; anything else is None."""
+    assert parse_preview_format_version(value) == expected
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("version", [PREVIEW_FORMAT_VERSION + 1, 0, "v1", 1.5])
+def test_preview_unsupported_format_version_skipped(tmp_path, lazy, version):
+    """A /preview group in an unknown layout is skipped; the labels still load."""
+    path = tmp_path / "future_preview.slp"
+    _save_with_preview(path)
+    with h5py.File(path, "a") as f:
+        f["preview"].attrs["format_version"] = version
+
+    with pytest.warns(UserWarning, match="format_version"):
+        loaded = sio.load_slp(path, open_videos=False, lazy=lazy)
+    assert loaded.preview_frames == []
+    assert len(loaded.labeled_frames) == 1
+
+
+@pytest.mark.parametrize("version", [None, 1.0])
+def test_preview_missing_or_float_format_version_read(tmp_path, version):
+    """No attribute reads as version 1; a whole-valued float is accepted."""
+    path = tmp_path / "preview.slp"
+    labels = _save_with_preview(path)
+    with h5py.File(path, "a") as f:
+        if version is None:
+            del f["preview"].attrs["format_version"]
+        else:
+            f["preview"].attrs["format_version"] = version
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loaded = sio.load_slp(path, open_videos=False)
+    assert len(loaded.preview_frames) == 1
+    assert loaded.preview_frames[0].data == labels.preview_frames[0].data
+
+
+def test_pillow_is_a_declared_dependency():
+    """Pillow is imported by core modules, so it must be a core requirement."""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    with open(pyproject, "rb") as f:
+        requirements = tomllib.load(f)["project"]["dependencies"]
+    names = [re.split(r"[\s<>=!~;\[(]", r, maxsplit=1)[0].lower() for r in requirements]
+    assert "pillow" in names
+
+
+def _newer_preview_file(path, version=PREVIEW_FORMAT_VERSION + 1):
+    """Save labels with a preview, then mark it as a newer (or invalid) layout."""
+    labels = _save_with_preview(path)
+    with h5py.File(path, "a") as f:
+        f["preview"].attrs["format_version"] = version
+        f["preview"].create_dataset("future_field", data=np.arange(3))
+        f.create_dataset("future_member", data=np.arange(2))
+    return labels
+
+
+def _preview_attrs(path):
+    with h5py.File(path, "r") as f:
+        if "preview" not in f:
+            return None
+        grp = f["preview"]
+        return (grp.attrs["format_version"], "future_field" in grp, grp["data"][()])
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_newer_preview_carried_in_place_and_with_preserve_unknown(tmp_path, lazy):
+    """A preview in a newer layout survives saves that keep the source's members."""
+    src = tmp_path / "src.slp"
+    _newer_preview_file(src)
+    original = _preview_attrs(src)
+
+    with pytest.warns(UserWarning, match="newer than this version"):
+        labels = sio.load_slp(src, open_videos=False, lazy=lazy)
+    assert labels.preview_frames == []
+
+    kept = tmp_path / "kept.slp"
+    labels.save(kept, preserve_unknown=True)
+    got = _preview_attrs(kept)
+    assert got[:2] == original[:2]
+    np.testing.assert_array_equal(got[2], original[2])
+    with h5py.File(kept, "r") as f:
+        assert "future_member" in f
+
+    dropped = tmp_path / "dropped.slp"
+    labels.save(dropped)
+    assert _preview_attrs(dropped) is None
+
+    labels.save(src)  # In place.
+    got = _preview_attrs(src)
+    assert got[:2] == original[:2]
+    with h5py.File(src, "r") as f:
+        assert "future_member" not in f  # Only the preview is kept in place.
+
+
+def test_newer_preview_replaced_or_omitted_when_asked(tmp_path):
+    """preview=False drops a newer-layout preview; a new preview replaces it."""
+    src = tmp_path / "src.slp"
+    _newer_preview_file(src)
+    with pytest.warns(UserWarning):
+        labels = sio.load_slp(src, open_videos=False)
+
+    off = tmp_path / "off.slp"
+    labels.save(off, preserve_unknown=True, preview=False)
+    assert _preview_attrs(off) is None
+
+    video = labels.videos[0]
+    labels.preview_frames = [
+        PreviewFrame.from_image(video, 0, np.zeros((8, 8), dtype=np.uint8))
+    ]
+    new = tmp_path / "new.slp"
+    labels.save(new, preserve_unknown=True)
+    version, has_future, _ = _preview_attrs(new)
+    assert int(version) == PREVIEW_FORMAT_VERSION and not has_future
+
+
+@pytest.mark.parametrize("version", [0, "v1", 1.5])
+def test_invalid_preview_version_dropped_and_worded(tmp_path, version):
+    """An invalid version is never carried, and the warning doesn't say upgrade."""
+    src = tmp_path / "src.slp"
+    _newer_preview_file(src, version=version)
+    with pytest.warns(UserWarning, match="not a valid version") as record:
+        labels = sio.load_slp(src, open_videos=False)
+    assert not any("upgrade" in str(w.message) for w in record)
+    labels.save(src, preserve_unknown=True)
+    assert _preview_attrs(src) is None

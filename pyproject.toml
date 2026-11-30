@@ -28,6 +28,7 @@ dependencies = [
     "simplejson",
     "imageio",
     "imageio-ffmpeg>=0.5.0",
+    "pillow>=9.1",
     "tifffile",
     "tqdm",
     "pyyaml",

@@ -169,6 +169,14 @@ file.slp
 │   ├── score_offsets            # Dataset: int64 (n_events+1) CSR offsets into scores
 │   └── meta_owner/meta_key/meta_val  # Dataset: per-event EAV metadata (omitted if none)
 │
+├── /preview/                    # Group: Downscaled JPEG preview frames (optional)
+│   ├── @format_version          # Attribute: int64 layout version of this group (1)
+│   ├── video, frame_idx         # Dataset: int64 index into videos_json, frame index
+│   ├── orig_width, orig_height  # Dataset: int32 full frame size (pose coordinates)
+│   ├── width, height            # Dataset: int32 size of the stored JPEG
+│   ├── data_start, data_end     # Dataset: int64 half-open byte range into data
+│   └── data                     # Dataset: uint8 concatenated JPEG bytes
+│
 └── /video{N}/                   # Group: Per-video embedded data (one per video)
     ├── /video                   # Dataset: Embedded image data
     │   ├── @format              # Attribute: "png", "jpg", or "hdf5"
@@ -428,6 +436,51 @@ The `channel_order` attribute (introduced in format 1.4) tracks the color channe
 - **Raw HDF5 arrays**: RGB (`"RGB"`)
 
 This ensures correct color reproduction when reading embedded frames.
+
+## Preview Frames
+
+An SLP file can carry a few small JPEG frames in an optional `/preview` group,
+so a file browser or viewer (macOS Quick Look, for example) can draw the poses
+over a real frame without opening the videos, which may be linked rather than
+embedded. The group is new in sleap-io 0.10 and is independent of the table
+layout: it is written in both the 2.x layout and format 3.0, doesn't change
+`format_id` or make a save choose format 3.0, and readers that don't know it
+ignore it. sleap-io loads it into [`Labels.preview_frames`][sleap_io.Labels]
+as [`PreviewFrame`][sleap_io.PreviewFrame] objects.
+
+| Member | Shape | Dtype | Description |
+|--------|-------|-------|-------------|
+| `@format_version` | scalar | `i8` | Layout version of the group, currently `1` |
+| `video` | `(N,)` | `i8` | Row of `videos_json` the frame comes from |
+| `frame_idx` | `(N,)` | `i8` | Frame index in that video |
+| `orig_width`, `orig_height` | `(N,)` | `i4` | Size of the full frame, the space pose coordinates are in |
+| `width`, `height` | `(N,)` | `i4` | Size of the stored JPEG (at most the full size; never upscaled) |
+| `data_start`, `data_end` | `(N,)` | `i8` | Half-open byte range of frame `i` in `data` |
+| `data` | `(B,)` | `u1` | Baseline JPEG images (RGB or grayscale), concatenated, uncompressed |
+
+To draw a pose on a preview, scale its coordinates by `width / orig_width` and
+`height / orig_height`.
+
+**Writing.** The `preview` option of [`save_slp`][sleap_io.save_slp] controls
+the group: `"auto"` (the default) keeps previews the labels already hold and
+otherwise stores one frame only if a local, non-embedded video already has an
+open reader, so a save never opens a video just for a preview; `.pkg.slp` files,
+whose frames are embedded, get none. `True` captures one frame, an integer `n`
+captures up to `n`, and `False` or `0` writes no group. Frames are chosen from
+frames with user instances first, then other annotated frames, then frame 0,
+scaled to at most 768 pixels on the long side. Capture is best-effort: a video
+that can't be read is skipped without failing the save.
+
+**Reading.** Rows whose `video` index is out of range or whose byte range falls
+outside `data` are skipped, and a group missing one of the datasets above is
+ignored. A group without `@format_version` is read as version 1. A group whose
+`@format_version` is not a whole number from 1 to the version this sleap-io
+writes is skipped with a `UserWarning`: the labels load as usual, with no
+preview frames, and `sio show` reports the group as skipped. A group in a newer
+layout (a larger whole number) is carried over unchanged when the labels are
+saved in place or with `preserve_unknown=True` and `preview="auto"`, unless the
+save writes a new preview; any other save drops it. A group with an invalid
+version is always dropped.
 
 ## Skeletons
 

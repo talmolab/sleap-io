@@ -13744,6 +13744,24 @@ def _plain_text(text: str) -> str:
     return " ".join(plain.split())
 
 
+def test_show_reports_a_skipped_newer_preview(tmp_path, centered_pair_low_quality_path):
+    """`sio show` doesn't count a preview in a newer layout and says it's skipped."""
+    slp_path = tmp_path / "newer_preview.slp"
+    _make_rich_v3_slp(slp_path, video_path=centered_pair_low_quality_path)
+    with h5py.File(slp_path, "r+") as f:
+        f["preview"].attrs["format_version"] = 99
+
+    res = CliRunner().invoke(
+        cli, ["show", str(slp_path), "--format", "--no-open-videos"]
+    )
+    assert res.exit_code == 0, res.output
+    out = _plain_text(res.output)
+    assert "preview frame" not in out.split("Preview Frames:")[0]
+    assert "format v99 (newer than this sleap-io reads: skipped on load)" in out
+    data = _invoke_json(["show", str(slp_path), "--json", "--no-open-videos"])
+    assert data["stats"]["n_preview_frames"] == 0
+
+
 def test_show_header_all_modalities_and_preview_and_format_flag(
     tmp_path, centered_pair_low_quality_path
 ):

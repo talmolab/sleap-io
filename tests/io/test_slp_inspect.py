@@ -533,6 +533,49 @@ def test_inspect_preview_group(tmp_path):
     assert info.unknown_toplevel == []
 
 
+def test_inspect_preview_group_non_numeric_format_version(tmp_path):
+    labels = _make_sample_labels()
+    labels.preview_frames = [
+        PreviewFrame.from_image(
+            labels.videos[0], frame_idx=0, image=np.zeros((8, 8), dtype=np.uint8)
+        )
+    ]
+    p = tmp_path / "odd_preview.slp"
+    sio.save_slp(labels, p, slp_version="v3")
+    with h5py.File(p, "a") as f:
+        f["preview"].attrs["format_version"] = "v1"
+
+    info = inspect_slp_file(p)
+    assert info is not None
+    assert info.preview is not None
+    assert info.preview["format_version"] is None
+    assert info.preview["status"] == "invalid"
+    assert info.preview["count"] == 1
+
+
+@pytest.mark.parametrize(
+    "version, expected", [(None, (1, "ok")), (2, (2, "newer")), (1, (1, "ok"))]
+)
+def test_inspect_preview_group_status(tmp_path, version, expected):
+    labels = _make_sample_labels()
+    labels.preview_frames = [
+        PreviewFrame.from_image(
+            labels.videos[0], frame_idx=0, image=np.zeros((8, 8), dtype=np.uint8)
+        )
+    ]
+    p = tmp_path / "status_preview.slp"
+    sio.save_slp(labels, p, slp_version="v3")
+    with h5py.File(p, "a") as f:
+        if version is None:
+            del f["preview"].attrs["format_version"]
+        else:
+            f["preview"].attrs["format_version"] = version
+
+    info = inspect_slp_file(p)
+    assert (info.preview["format_version"], info.preview["status"]) == expected
+    assert info.to_dict()["preview"]["status"] == expected[1]
+
+
 # ---------------------------------------------------------------------------
 # Unreadable future files (format_id >= 4.0 and unsupported required_features)
 # ---------------------------------------------------------------------------

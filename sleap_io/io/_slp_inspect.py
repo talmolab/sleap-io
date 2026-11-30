@@ -20,7 +20,10 @@ import numpy as np
 
 from sleap_io.io import slp
 from sleap_io.io.format_defaults import get_v3_defaults
-from sleap_io.model.preview import PREVIEW_FORMAT_VERSION
+from sleap_io.model.preview import (
+    PREVIEW_FORMAT_VERSION,
+    preview_version_status,
+)
 from sleap_io.model.record_metadata import metadata_column_kinds
 from sleap_io.version import __version__
 
@@ -340,6 +343,7 @@ class SlpFileInfo:
                 {
                     "count": int(self.preview["count"]),
                     "format_version": self.preview["format_version"],
+                    "status": self.preview.get("status", "ok"),
                     "total_bytes": int(self.preview["total_bytes"]),
                     "frames": [dict(fr) for fr in self.preview["frames"]],
                 }
@@ -885,9 +889,7 @@ def _inspect_preview_from_hdf5(f: h5py.File) -> dict[str, Any] | None:
     if not isinstance(grp, h5py.Group):
         return None
 
-    fmt_ver = (
-        int(grp.attrs["format_version"]) if "format_version" in grp.attrs else None
-    )
+    fmt_ver, status = preview_version_status(grp.attrs)
     total_bytes = (
         int(grp["data"].size)
         if "data" in grp and isinstance(grp["data"], h5py.Dataset)
@@ -922,6 +924,7 @@ def _inspect_preview_from_hdf5(f: h5py.File) -> dict[str, Any] | None:
     return {
         "count": len(frames),
         "format_version": fmt_ver,
+        "status": status,
         "total_bytes": total_bytes,
         "frames": frames,
     }
@@ -948,6 +951,7 @@ def _inspect_preview_from_labels(labels: Labels) -> dict[str, Any] | None:
     return {
         "count": len(frames),
         "format_version": PREVIEW_FORMAT_VERSION,
+        "status": "ok",
         "total_bytes": int(total_bytes),
         "frames": frames,
     }

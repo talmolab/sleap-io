@@ -795,6 +795,7 @@ def _print_version(ctx: click.Context, param: click.Parameter, value: bool) -> N
     lines.append(f"  numpy: {_get_package_version('numpy')}")
     lines.append(f"  h5py: {_get_package_version('h5py')}")
     lines.append(f"  imageio: {_get_package_version('imageio')}")
+    lines.append(f"  pillow: {_get_package_version('pillow')}")
     lines.append(f"  skia-python: {_get_package_version('skia-python')}")
     lines.append(f"  colorcet: {_get_package_version('colorcet')}")
     lines.append("")
@@ -917,8 +918,14 @@ def _count_negative_frames(labels: Labels) -> int:
 
 
 def _count_preview_frames(labels: Labels, slp_info: Any = None) -> int:
-    """Return the number of preview frames stored in the file or labels."""
+    """Return the number of readable preview frames in the file or labels.
+
+    A `/preview` group in a layout this version doesn't read is skipped on load,
+    so it counts as none.
+    """
     if slp_info is not None and slp_info.preview is not None:
+        if slp_info.preview.get("status", "ok") != "ok":
+            return 0
         return int(slp_info.preview.get("count", 0))
     return len(labels.preview_frames)
 
@@ -929,7 +936,7 @@ def _format_file_type(
     """Build a human-readable ``Type:`` label from actual embedded/preview state."""
     is_embedded = _has_embedded_videos(labels, slp_info=slp_info)
     if slp_info is not None and slp_info.preview is not None:
-        n_preview = int(slp_info.preview.get("count", 0))
+        n_preview = _count_preview_frames(labels, slp_info=slp_info)
     elif labels is not None:
         n_preview = len(labels.preview_frames)
     else:
@@ -1256,6 +1263,11 @@ def _print_slp_format_details(slp_info: Any) -> None:
         total_bytes = prev.get("total_bytes", 0)
         fmt_ver = prev.get("format_version")
         ver_suffix = f", format v{fmt_ver}" if fmt_ver is not None else ""
+        status = prev.get("status", "ok")
+        if status == "newer":
+            ver_suffix += " (newer than this sleap-io reads: skipped on load)"
+        elif status == "invalid":
+            ver_suffix += " (invalid format_version: skipped on load)"
         console.print()
         console.print(
             f"[dim]Preview Frames:[/] {count} frame{'s' if count != 1 else ''}, "
