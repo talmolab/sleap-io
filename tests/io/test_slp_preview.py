@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import re
 import warnings
 
 import h5py
@@ -22,6 +24,7 @@ from sleap_io.model.preview import (
     DEFAULT_PREVIEW_MAX_SIZE,
     PREVIEW_FORMAT_VERSION,
     PreviewFrame,
+    parse_preview_format_version,
 )
 from sleap_io.model.skeleton import Skeleton
 from sleap_io.model.video import Video
@@ -329,3 +332,76 @@ def test_preview_excluded_from_labels_equality():
         ],
     )
     assert a == b
+
+
+def _save_with_preview(path):
+    """Save labels with one preview frame and return them."""
+    video = Video(filename="fake.mp4", open_backend=False)
+    labels = Labels(
+        labeled_frames=[LabeledFrame(video=video, frame_idx=0)],
+        preview_frames=[
+            PreviewFrame.from_image(video, 0, np.zeros((16, 16, 3), dtype=np.uint8))
+        ],
+    )
+    labels.save(path)
+    return labels
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (np.int64(1), 1),
+        (np.int32(2), 2),
+        (np.float64(1.0), 1),
+        (np.array([1.0]), 1),
+        (np.float64(1.5), None),
+        (b"1", None),
+        ("1", None),
+        (np.bool_(True), None),
+        (np.array([1, 2]), None),
+    ],
+)
+def test_parse_preview_format_version(value, expected):
+    """Whole numbers of any numeric type parse; anything else is None."""
+    assert parse_preview_format_version(value) == expected
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("version", [PREVIEW_FORMAT_VERSION + 1, 0, "v1", 1.5])
+def test_preview_unsupported_format_version_skipped(tmp_path, lazy, version):
+    """A /preview group in an unknown layout is skipped; the labels still load."""
+    path = tmp_path / "future_preview.slp"
+    _save_with_preview(path)
+    with h5py.File(path, "a") as f:
+        f["preview"].attrs["format_version"] = version
+
+    with pytest.warns(UserWarning, match="format_version"):
+        loaded = sio.load_slp(path, open_videos=False, lazy=lazy)
+    assert loaded.preview_frames == []
+    assert len(loaded.labeled_frames) == 1
+
+
+@pytest.mark.parametrize("version", [None, 1.0])
+def test_preview_missing_or_float_format_version_read(tmp_path, version):
+    """No attribute reads as version 1; a whole-valued float is accepted."""
+    path = tmp_path / "preview.slp"
+    labels = _save_with_preview(path)
+    with h5py.File(path, "a") as f:
+        if version is None:
+            del f["preview"].attrs["format_version"]
+        else:
+            f["preview"].attrs["format_version"] = version
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loaded = sio.load_slp(path, open_videos=False)
+    assert len(loaded.preview_frames) == 1
+    assert loaded.preview_frames[0].data == labels.preview_frames[0].data
+
+
+def test_pillow_is_a_declared_dependency():
+    """Pillow is imported by core modules, so it must be a core requirement."""
+    requirements = importlib.metadata.requires("sleap-io") or []
+    core = [r for r in requirements if "extra ==" not in r]
+    names = [re.split(r"[\s<>=!~;\[(]", r, maxsplit=1)[0].lower() for r in core]
+    assert "pillow" in names

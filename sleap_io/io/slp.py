@@ -176,6 +176,7 @@ from sleap_io.model.preview import (
     DEFAULT_PREVIEW_QUALITY,
     PREVIEW_FORMAT_VERSION,
     PreviewFrame,
+    parse_preview_format_version,
 )
 from sleap_io.model.record_metadata import metadata_column_kinds
 from sleap_io.model.roi import ROI, PredictedROI, UserROI
@@ -12544,7 +12545,14 @@ def read_preview(
         _hdf5_file: Optional already-open `h5py.File` handle.
 
     Returns:
-        List of `PreviewFrame` objects (empty if ``/preview`` is absent).
+        List of `PreviewFrame` objects (empty if ``/preview`` is absent, malformed,
+        or in a layout this version doesn't understand).
+
+    Warns:
+        UserWarning: If the group's ``format_version`` attribute is not a whole
+            number from 1 to `PREVIEW_FORMAT_VERSION`. The preview is skipped and
+            the labels load as usual. A group without the attribute is read as
+            version 1.
     """
     ctx = (
         nullcontext(_hdf5_file)
@@ -12556,6 +12564,20 @@ def read_preview(
             return []
         grp = f["preview"]
         if not isinstance(grp, h5py.Group):
+            return []
+        raw_version = grp.attrs.get("format_version", 1)
+        version = parse_preview_format_version(raw_version)
+        if version is None or not 1 <= version <= PREVIEW_FORMAT_VERSION:
+            shown = raw_version if version is None else version
+            warnings.warn(
+                f"Skipping the preview frames embedded in "
+                f"{_redact_names(str(labels_path))}: its /preview format_version "
+                f"{shown!r} isn't one this version of sleap-io reads (1 to "
+                f"{PREVIEW_FORMAT_VERSION}). The labels load as usual; upgrade "
+                "sleap-io to read the preview.",
+                UserWarning,
+                stacklevel=_caller_stacklevel(),
+            )
             return []
         required = (
             "video",

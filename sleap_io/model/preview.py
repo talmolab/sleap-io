@@ -12,9 +12,36 @@ from PIL import Image
 if TYPE_CHECKING:
     from sleap_io.model.video import Video
 
+# Layout version of the `/preview` group, stored in its `format_version` attribute.
+# Readers load preview groups up to this version and skip newer ones with a warning
+# (see `parse_preview_format_version`).
 PREVIEW_FORMAT_VERSION = 1
 DEFAULT_PREVIEW_MAX_SIZE = 768
 DEFAULT_PREVIEW_QUALITY = 80
+
+
+def parse_preview_format_version(value: object) -> int | None:
+    """Return the `/preview` group's `format_version` attribute as an integer.
+
+    Writers may store the attribute as any integer type, or as a whole-valued
+    float (from a writer that stores every number as a float), possibly wrapped
+    in a one-element array.
+
+    Args:
+        value: The raw attribute value read from HDF5.
+
+    Returns:
+        The version as an `int`, or `None` if the value is not a whole number.
+    """
+    arr = np.asarray(value)
+    if arr.size != 1 or not (
+        np.issubdtype(arr.dtype, np.integer) or np.issubdtype(arr.dtype, np.floating)
+    ):
+        return None
+    number = float(arr.reshape(()))
+    if not number.is_integer():
+        return None
+    return int(number)
 
 
 def _to_uint8_image(image: np.ndarray) -> np.ndarray:

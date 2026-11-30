@@ -20,7 +20,10 @@ import numpy as np
 
 from sleap_io.io import slp
 from sleap_io.io.format_defaults import get_v3_defaults
-from sleap_io.model.preview import PREVIEW_FORMAT_VERSION
+from sleap_io.model.preview import (
+    PREVIEW_FORMAT_VERSION,
+    parse_preview_format_version,
+)
 from sleap_io.model.record_metadata import metadata_column_kinds
 from sleap_io.version import __version__
 
@@ -886,7 +889,9 @@ def _inspect_preview_from_hdf5(f: h5py.File) -> dict[str, Any] | None:
         return None
 
     fmt_ver = (
-        int(grp.attrs["format_version"]) if "format_version" in grp.attrs else None
+        parse_preview_format_version(grp.attrs["format_version"])
+        if "format_version" in grp.attrs
+        else None
     )
     total_bytes = (
         int(grp["data"].size)
