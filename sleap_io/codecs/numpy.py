@@ -197,7 +197,9 @@ def to_numpy(
 
         Missing data will be replaced with `np.nan`.
 
-        If this is a single instance project, a track does not need to be assigned.
+        If this is a single instance project with at most one track, a track does
+        not need to be assigned. With 2+ tracks, each track keeps its own column
+        even if the tracks never appear in the same frame.
 
         When `user_instances=False`, only predicted instances will be returned.
         When `user_instances=True`, user instances will be preferred over predicted
@@ -256,10 +258,11 @@ def to_numpy(
         lfs, user_instances=user_instances, predicted_instances=predicted_instances
     )
 
-    # Case 1: We don't care about order because there's only 1 instance per frame,
-    # or we're considering untracked instances.
+    # Case 1: We don't care about order because there's only 1 instance per frame
+    # and at most one track, or we're considering untracked instances. With 2+
+    # tracks, keep them in separate columns even if they never share a frame.
     is_single_instance = n_instances == 1
-    untracked = untracked or is_single_instance
+    untracked = untracked or (is_single_instance and len(labels.tracks) <= 1)
     if untracked:
         n_tracks = n_instances
     else:

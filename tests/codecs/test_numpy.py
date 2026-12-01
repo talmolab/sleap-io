@@ -812,6 +812,52 @@ def test_to_numpy_user_only_frame_without_user_instances():
     assert np.all(np.isnan(arr))  # All NaN since no user instances
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_to_numpy_tracks_never_in_same_frame(tmp_path, lazy):
+    """Distinct tracks stay in separate columns when they never share a frame."""
+    skeleton = Skeleton(["a", "b"])
+    video = Video(filename="fake.mp4", open_backend=False)
+    video.backend_metadata["shape"] = (2, 64, 64, 1)
+    track_a, track_b = Track("mouseA"), Track("mouseB")
+
+    lf0 = LabeledFrame(
+        video=video,
+        frame_idx=0,
+        instances=[
+            Instance.from_numpy(
+                np.array([[1.0, 1.0], [2.0, 2.0]]), skeleton, track=track_a
+            )
+        ],
+    )
+    lf1 = LabeledFrame(
+        video=video,
+        frame_idx=1,
+        instances=[
+            Instance.from_numpy(
+                np.array([[9.0, 9.0], [8.0, 8.0]]), skeleton, track=track_b
+            )
+        ],
+    )
+    labels = Labels(
+        [lf0, lf1], videos=[video], skeletons=[skeleton], tracks=[track_a, track_b]
+    )
+    if lazy:
+        labels.save(tmp_path / "labels.slp")
+        labels = load_slp(tmp_path / "labels.slp", lazy=True)
+        assert labels.is_lazy
+
+    arr = to_numpy(labels, untracked=False)
+
+    assert arr.shape == (2, 2, 2, 2)
+    np.testing.assert_array_equal(arr[0, 0], [[1.0, 1.0], [2.0, 2.0]])
+    np.testing.assert_array_equal(arr[1, 1], [[9.0, 9.0], [8.0, 8.0]])
+    assert np.isnan(arr[0, 1]).all()
+    assert np.isnan(arr[1, 0]).all()
+
+    # Explicitly untracked output still packs everything into one column.
+    assert to_numpy(labels, untracked=True).shape == (2, 1, 2, 2)
+
+
 # =============================================================================
 # Lazy Fast Path Tests
 # =============================================================================
