@@ -585,9 +585,10 @@ class LazyDataStore:
             video_frame_data, user_instances
         )
 
-        # Single instance case forces untracked mode (matches eager behavior)
+        # Single instance case with at most one track forces untracked mode
+        # (matches eager behavior)
         is_single_instance = n_instances == 1
-        untracked = untracked or is_single_instance
+        untracked = untracked or (is_single_instance and len(self.tracks) <= 1)
 
         if untracked:
             n_tracks = n_instances
