@@ -52,6 +52,11 @@ __getattr__, __dir__, __all__ = lazy.attach(
         ],
         # Video reading functions from sleap_io.io.video_reading
         "io.seq": ["SeqVideo"],
+        "io.nvdec": [
+            "NVDECVideoReader",
+            "is_nvdec_available",
+            "probe_nvdec",
+        ],
         "io.video_reading": [
             "VideoBackend",
             "CropVideoBackend",
