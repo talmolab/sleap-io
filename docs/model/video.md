@@ -66,6 +66,24 @@ video = sio.Video("test.mp4", open_backend=False)
 frame = video[0]  # Backend opens automatically on first access
 ```
 
+### Reading batches into a buffer
+
+`read_batch` reads a list of frames into a new `(N, H, W, C)` array, and `read_batch_into` reads them into an array you already have, which avoids allocating one per batch. This helps most when you read a long video batch by batch:
+
+```python
+import numpy as np
+
+n, height, width, channels = video.shape
+buffer = np.empty((32, height, width, channels), dtype=np.uint8)
+
+for start in range(0, n, 32):
+    frame_inds = range(start, min(start + 32, n))
+    batch = video.read_batch_into(frame_inds, buffer)  # A view of `buffer`
+    ...  # Use `batch` before the next call overwrites it
+```
+
+The buffer needs at least as many rows as there are frame indices, and the height, width and channels of the video. The returned array is a view of the first `len(frame_inds)` rows. Media videos read with PyAV or OpenCV are decoded straight into the buffer; other backends read the frames first and copy them in.
+
 ### Reduced-size reads
 
 For very large photos, `get_frame` can decode a frame at 1/2, 1/4 or 1/8 size inside the JPEG decoder, which is much faster than decoding the full image and resizing it. `get_frame_size` returns a frame's full `(height, width)` from the file header without decoding it, so you can pick the largest factor that still covers the size you need:
@@ -161,6 +179,23 @@ Available plugins and their aliases:
 | `opencv` | `"opencv"`, `"cv"`, `"cv2"`, `"ocv"` |
 | `FFMPEG` | `"FFMPEG"`, `"ffmpeg"`, `"imageio-ffmpeg"`, `"imageio_ffmpeg"` |
 | `pyav` | `"pyav"`, `"av"` |
+
+With no plugin set, a media video is read with the first one that is installed, in the order `pyav`, `opencv`, `FFMPEG`.
+
+### GPU decoding with NVDEC
+
+[`NVDECVideoReader`](#sleap_io.NVDECVideoReader) decodes a local video on an NVIDIA GPU. It needs [PyNvVideoCodec](https://pypi.org/project/PyNvVideoCodec/) and PyTorch with CUDA, neither of which sleap-io installs. It is a separate reader, not a `Video` backend: frames are read in order, either as CUDA tensors or into a NumPy buffer.
+
+```python
+with sio.NVDECVideoReader("video.mp4") as reader:
+    print(reader.using_nvdec, reader.fallback_reason)
+    for frame_inds, batch in reader.iter_batches_gpu(32):  # (N, C, H, W) uint8 on GPU
+        ...
+```
+
+Before decoding, the reader checks that the GPU can decode the video. When it cannot (no GPU, an unsupported codec or pixel format, 10-bit video), it reads with PyAV on the CPU instead and `fallback_reason` says why; pass `strict=True` to raise an error instead. `sio.probe_nvdec(path)` runs the same check on its own.
+
+Grayscale frames are identical to the ones PyAV reads for H.264 and HEVC. Color frames are converted to RGB by the GPU and are not: they differ by a level or two for standard-definition video, and by up to about 40 levels in saturated colors for HD video (1280x720 and larger), where the GPU uses the BT.709 matrix and sleap-io's CPU backends use BT.601. Reading an earlier frame than the last one restarts decoding from the start of the video.
 
 ## Embedded videos
 
@@ -310,3 +345,5 @@ classDiagram
 ## API reference
 
 ::: sleap_io.Video
+
+::: sleap_io.NVDECVideoReader
