@@ -1581,11 +1581,18 @@ def test_media_video_av1_defaults_to_pyav(av1_video_path):
         assert abs(_square_left_edge(frame) - (4 + AV1_SQUARE_STEP * i)) <= 2
 
 
-@pytest.mark.skipif(cv2 is None, reason="OpenCV is only the default when installed")
-def test_media_video_h264_still_defaults_to_opencv(centered_pair_low_quality_path):
-    """Test that the codec rule leaves non-AV1 videos on OpenCV."""
+def test_media_video_h264_defaults_to_pyav_over_opencv(
+    centered_pair_low_quality_path, monkeypatch
+):
+    """Test default plugin order prioritizes pyav over opencv when av is available."""
+    import sys
+
     sio.set_default_video_plugin(None)
-    assert MediaVideo(centered_pair_low_quality_path).plugin == "opencv"
+    if "av" in sys.modules:
+        assert MediaVideo(centered_pair_low_quality_path).plugin == "pyav"
+    if cv2 is not None:
+        monkeypatch.delitem(sys.modules, "av", raising=False)
+        assert MediaVideo(centered_pair_low_quality_path).plugin == "opencv"
 
 
 def test_media_video_av1_explicit_plugin_wins(av1_video_path):

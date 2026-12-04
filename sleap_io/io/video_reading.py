@@ -209,6 +209,147 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                 format = None
             return super()._unpack_frame(frame, format=format)
 
+        def _extract_y_plane_into(self, frame, dst_2d: np.ndarray) -> None:
+            """Extract an 8-bit grayscale frame directly into preallocated `dst_2d`."""
+            h, w = frame.height, frame.width
+            if dst_2d.shape != (h, w):
+                raise ValueError(
+                    f"Output buffer spatial shape {dst_2d.shape} does not match "
+                    f"frame shape {(h, w)}."
+                )
+            fmt_name = frame.format.name
+            if (
+                fmt_name in _PYAV_Y_PLANE_FULL_RANGE
+                or fmt_name in _PYAV_Y_PLANE_LIMITED_RANGE
+            ):
+                plane = frame.planes[0]
+                ls = plane.line_size
+                buf = np.frombuffer(plane, dtype=np.uint8)
+                if ls >= w and len(buf) >= h * ls:
+                    y = (
+                        buf[: h * w].reshape(h, w)
+                        if ls == w
+                        else buf[: h * ls].reshape(h, ls)[:, :w]
+                    )
+                    if fmt_name in _PYAV_Y_PLANE_FULL_RANGE:
+                        np.copyto(dst_2d, y)
+                        return
+                    if (
+                        "cv2" in sys.modules
+                        and dst_2d.dtype == np.uint8
+                        and dst_2d.flags["C_CONTIGUOUS"]
+                    ):
+                        cv2.LUT(y, _YUV_MPEG_TO_FULL_LUT, dst=dst_2d)
+                        return
+                    np.take(_YUV_MPEG_TO_FULL_LUT, y, out=dst_2d)
+                    return
+
+            # Fallback for 10-bit, RGB-native, or exotic pixel formats.
+            gray_frame = self._reformat(frame, format="gray")
+            plane = gray_frame.planes[0]
+            gh, gw, ls = gray_frame.height, gray_frame.width, plane.line_size
+            buf = np.frombuffer(plane, dtype=np.uint8)
+            if ls == gw and len(buf) >= gh * gw:
+                np.copyto(dst_2d, buf[: gh * gw].reshape(gh, gw))
+            elif ls > gw and len(buf) >= gh * ls:
+                np.copyto(dst_2d, buf[: gh * ls].reshape(gh, ls)[:, :gw])
+            else:
+                np.copyto(dst_2d, super()._unpack_frame(gray_frame, format=None))
+
+        def _unpack_frame_into(
+            self, frame, dst: np.ndarray, *, format: str | None = None
+        ) -> None:
+            """Unpack a decoded `av.VideoFrame` directly into preallocated `dst`."""
+            if format in ("gray", "gray8"):
+                dst_2d = dst[:, :, 0] if dst.ndim == 3 else dst
+                self._extract_y_plane_into(frame, dst_2d)
+                return
+
+            if format == "rgb24":
+                if frame.format.name != "rgb24":
+                    frame = self._reformat(frame, format="rgb24")
+                plane = frame.planes[0]
+                h, w, ls = frame.height, frame.width, plane.line_size
+                if dst.shape != (h, w, 3):
+                    raise ValueError(
+                        f"Output buffer shape {dst.shape} does not match "
+                        f"RGB frame shape {(h, w, 3)}."
+                    )
+                row_bytes = w * 3
+                buf = np.frombuffer(plane, dtype=np.uint8)
+                if ls == row_bytes and len(buf) >= h * row_bytes:
+                    np.copyto(dst, buf[: h * row_bytes].reshape(h, w, 3))
+                    return
+                if ls > row_bytes and len(buf) >= h * ls:
+                    if dst.flags["C_CONTIGUOUS"]:
+                        np.copyto(
+                            dst.reshape(h, row_bytes),
+                            buf[: h * ls].reshape(h, ls)[:, :row_bytes],
+                        )
+                    else:
+                        np.copyto(
+                            dst,
+                            np.ascontiguousarray(
+                                buf[: h * ls].reshape(h, ls)[:, :row_bytes]
+                            ).reshape(h, w, 3),
+                        )
+                    return
+                np.copyto(dst, super()._unpack_frame(frame, format=None))
+                return
+
+            arr = self._unpack_frame(frame, format=format)
+            np.copyto(dst, arr)
+
+        def read_batch_into(
+            self,
+            frame_inds,
+            out: np.ndarray,
+            *,
+            format: str = "rgb24",
+            thread_type: str | None = None,
+            constant_framerate: bool | None = None,
+        ) -> np.ndarray:
+            """Decode `frame_inds` directly into preallocated `(>=N, H, W, C)` `out`.
+
+            Eliminates per-batch and per-frame allocations (preventing 4 KB mmap
+            page-fault stalls under ``NUMPY_MADVISE_HUGEPAGE=0``) and bypasses
+            per-frame imageio dispatch overhead on sequential reads.
+            """
+            inds = [int(i) for i in frame_inds]
+            n = len(inds)
+            if n == 0:
+                return out[:0]
+
+            if thread_type is not None:
+                stream = self._video_stream
+                if stream is not None and not (
+                    stream.thread_type == thread_type
+                    or getattr(stream.thread_type, "name", None) == thread_type
+                ):
+                    if not stream.codec_context.is_open:
+                        try:
+                            stream.thread_type = thread_type
+                        except (ValueError, av.FFmpegError):
+                            pass
+
+            if constant_framerate is None:
+                variable_fps = bool(self._container.format.flags & 0x400)
+                constant_framerate = not variable_fps
+
+            for k, idx in enumerate(inds):
+                if idx < 0:
+                    raise IndexError(f"Frame index {idx} out of range.")
+                if idx != self._next_idx:
+                    self._seek(idx, constant_framerate=constant_framerate)
+                try:
+                    frame = next(self._decoder)
+                except StopIteration as exc:
+                    raise IndexError(f"Failed to read frame index {idx}.") from exc
+                self._next_idx += 1
+                self._unpack_frame_into(frame, out[k], format=format)
+
+            return out[:n]
+
         def _seek(self, index: int, *, constant_framerate: bool = True) -> None:
             """Seek so that the next decoded frame is the one at `index`."""
             if not constant_framerate:
@@ -245,11 +386,11 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                 self._next_idx += 1
 
 
-# Track available backends (populated on module import)
+# Track available backends (populated on module import; ordered by default priority)
 _AVAILABLE_VIDEO_BACKENDS = {
+    "pyav": "av" in sys.modules,
     "opencv": "cv2" in sys.modules,
     "FFMPEG": "imageio_ffmpeg" in sys.modules,
-    "pyav": "av" in sys.modules,
 }
 
 _AVAILABLE_IMAGE_BACKENDS = {
@@ -1025,9 +1166,10 @@ class VideoBackend:
     @property
     def img_shape(self) -> tuple[int, int, int]:
         """Shape of a single frame in the video."""
-        height, width, channels = self.read_test_frame().shape
+        test_img = self.read_test_frame()
+        height, width, channels = test_img.shape
         if self.grayscale is None:
-            self.detect_grayscale()
+            self.detect_grayscale(test_img)
         if self.grayscale is False:
             channels = 3
         elif self.grayscale is True:
@@ -1192,6 +1334,50 @@ class VideoBackend:
 
         return imgs
 
+    def read_batch(self, frame_inds) -> np.ndarray:
+        """Read a batch of frames into a newly allocated `(N, H, W, C)` array.
+
+        Convenience alias for :meth:`get_frames` matching :meth:`read_batch_into`.
+        """
+        return self.get_frames(list(frame_inds))
+
+    @_remote._redacting_errors()
+    def read_batch_into(self, frame_inds, out: np.ndarray) -> np.ndarray:
+        """Read `frame_inds` into a preallocated `(>=N, H, W, C)` array `out`.
+
+        Subclasses (such as :class:`MediaVideo` with ``plugin="pyav"``) override
+        this to decode directly into ``out`` without per-batch allocations.
+
+        Args:
+            frame_inds: Sequence of frame indices to read.
+            out: Preallocated writable numpy array of shape ``(>=N, H, W, C)``.
+
+        Returns:
+            Zero-copy view ``out[:len(frame_inds)]`` populated with the frames.
+        """
+        inds = list(frame_inds)
+        n = len(inds)
+        if not isinstance(out, np.ndarray):
+            raise TypeError(f"out must be a numpy.ndarray, got {type(out).__name__}.")
+        if out.ndim != 4:
+            raise ValueError(f"out must be 4D (N, H, W, C), got shape {out.shape}.")
+        if out.shape[0] < n:
+            raise ValueError(
+                f"out batch dimension {out.shape[0]} is smaller than "
+                f"requested {n} frames."
+            )
+        if n == 0:
+            return out[:0]
+
+        imgs = self.get_frames(inds)
+        if out.shape[1:] != imgs.shape[1:]:
+            raise ValueError(
+                f"out frame shape {out.shape[1:]} does not match "
+                f"video shape {imgs.shape[1:]}."
+            )
+        np.copyto(out[:n], imgs)
+        return out[:n]
+
     def __getitem__(self, ind: int | list[int] | slice) -> np.ndarray:
         """Return a single frame or a list of frames from the video.
 
@@ -1291,18 +1477,15 @@ class MediaVideo(VideoBackend):
             else:
                 return _default_video_plugin
 
-        # Auto-detect based on what's available
-        if (
-            not _remote._is_url(self.filename)
-            and _probe_video_codec(self.filename) in PYAV_PREFERRED_CODECS
-        ):
+        # Auto-detect based on what's available: prioritize pyav (multi-threaded
+        # libav with direct Y-plane extraction and native AV1 support, 2.5x-15x
+        # faster than OpenCV on high-res/MPEG-4 streams) over opencv and FFMPEG.
+        if "av" in sys.modules:
             return "pyav"
-        if "cv2" in sys.modules:
+        elif "cv2" in sys.modules:
             return "opencv"
         elif "imageio_ffmpeg" in sys.modules:
             return "FFMPEG"
-        elif "av" in sys.modules:
-            return "pyav"
         else:
             # Enhanced error message with installation instructions
             raise ImportError(
@@ -1311,8 +1494,8 @@ class MediaVideo(VideoBackend):
                 "If you see this error, try reinstalling sleap-io:\n"
                 "  pip install --force-reinstall sleap-io\n\n"
                 "Alternative backends:\n"
-                "  opencv (fastest):  pip install sleap-io[opencv]\n"
-                "  pyav (balanced):   pip install sleap-io[pyav]\n\n"
+                "  pyav (recommended): pip install sleap-io[pyav]\n"
+                "  opencv:             pip install sleap-io[opencv]\n\n"
                 "For more information, see: https://io.sleap.ai"
             )
 
@@ -1362,15 +1545,25 @@ class MediaVideo(VideoBackend):
         """Number of frames in the video."""
         if self.plugin == "opencv":
             return int(self.reader.get(cv2.CAP_PROP_FRAME_COUNT))
-        else:
-            props = iio.improps(self.filename, plugin=self.plugin)
-            n_frames = props.n_images
-            if np.isinf(n_frames):
-                legacy_reader = self.reader.legacy_get_reader()
-                # Note: This might be super slow for some videos, so maybe we should
-                # defer evaluation of this or give the user control over it.
-                n_frames = legacy_reader.count_frames()
-            return n_frames
+        if self.plugin == "pyav" and "av" in sys.modules:
+            try:
+                container = av.open(self.filename)
+                try:
+                    n_frames = int(container.streams.video[0].frames)
+                finally:
+                    container.close()
+                if n_frames > 0:
+                    return n_frames
+            except Exception:
+                pass
+        props = iio.improps(self.filename, plugin=self.plugin)
+        n_frames = props.n_images
+        if np.isinf(n_frames):
+            legacy_reader = self.reader.legacy_get_reader()
+            # Note: This might be super slow for some videos, so maybe we should
+            # defer evaluation of this or give the user control over it.
+            n_frames = legacy_reader.count_frames()
+        return n_frames
 
     @property
     def fps(self) -> float | None:
@@ -1407,7 +1600,9 @@ class MediaVideo(VideoBackend):
             if self.plugin == "opencv":
                 fps = self.reader.get(cv2.CAP_PROP_FPS)
                 rate = fps if fps > 0 else None
-            elif _remote._is_url(self.filename):
+            elif (self.plugin == "pyav" and "av" in sys.modules) or _remote._is_url(
+                self.filename
+            ):
                 rate = _fps_from_av_container(self.filename)
             else:
                 # Use imageio v2 API to get metadata (v3 improps doesn't include fps)
@@ -1539,12 +1734,16 @@ class MediaVideo(VideoBackend):
                 (n, first_2d.shape[0], first_2d.shape[1], 1), dtype=first_2d.dtype
             )
             out[0, :, :, 0] = first_2d
-            for k in range(1, n):
-                idx = frame_inds[k]
-                img = reader.read(index=idx, **kwargs)
-                if img is None:
-                    raise IndexError(f"Failed to read frame index {idx}.")
-                out[k, :, :, 0] = img[..., 0] if img.ndim == 3 else img
+            if n > 1:
+                if hasattr(reader, "read_batch_into"):
+                    reader.read_batch_into(frame_inds[1:], out[1:], **kwargs)
+                else:
+                    for k in range(1, n):
+                        idx = frame_inds[k]
+                        img = reader.read(index=idx, **kwargs)
+                        if img is None:
+                            raise IndexError(f"Failed to read frame index {idx}.")
+                        out[k, :, :, 0] = img[..., 0] if img.ndim == 3 else img
             return out
 
         if self.keep_open:
@@ -1555,6 +1754,135 @@ class MediaVideo(VideoBackend):
             return _read_from(self._open_reader)
         with iio.imopen(self.filename, "r", plugin=self._imageio_plugin) as reader:
             return _read_from(reader)
+
+    @_remote._redacting_errors()
+    def read_batch_into(self, frame_inds, out: np.ndarray) -> np.ndarray:
+        """Decode `frame_inds` directly into preallocated `(>=N, H, W, C)` `out`.
+
+        On the ``"pyav"`` backend this performs zero per-batch or per-frame numpy
+        allocations (eliminating 4 KB ``mmap`` page-fault overhead when
+        ``NUMPY_MADVISE_HUGEPAGE=0`` and accepting CUDA-pinned host buffers from
+        PyTorch).
+
+        Args:
+            frame_inds: Sequence of frame indices to read.
+            out: Preallocated writable 4D numpy array of shape ``(>=N, H, W, C)``.
+
+        Returns:
+            Zero-copy view ``out[:len(frame_inds)]``.
+        """
+        inds = list(frame_inds)
+        n = len(inds)
+        if not isinstance(out, np.ndarray):
+            raise TypeError(f"out must be a numpy.ndarray, got {type(out).__name__}.")
+        if out.ndim != 4:
+            raise ValueError(f"out must be 4D (N, H, W, C), got shape {out.shape}.")
+        if out.shape[0] < n:
+            raise ValueError(
+                f"out batch dimension {out.shape[0]} is smaller than "
+                f"requested {n} frames."
+            )
+        if n == 0:
+            return out[:0]
+
+        # Auto-detect grayscale on first call without losing sequential position.
+        start_k = 0
+        if self.grayscale is None:
+            first_rgb = self._read_frame(inds[0])
+            self.detect_grayscale(first_rgb)
+            first = _to_single_channel(first_rgb) if self.grayscale else first_rgb
+            if out.shape[1:] != first.shape:
+                raise ValueError(
+                    f"out frame shape {out.shape[1:]} does not match "
+                    f"video shape {first.shape}."
+                )
+            np.copyto(out[0], first)
+            if n == 1:
+                return out[:1]
+            start_k = 1
+
+        rem_inds = inds[start_k:]
+        rem_out = out[start_k:n]
+        expected_c = 1 if self.grayscale else 3
+        if out.shape[3] != expected_c:
+            raise ValueError(
+                f"out channel count {out.shape[3]} does not match "
+                f"expected {expected_c} (grayscale={self.grayscale})."
+            )
+
+        if self.plugin == "pyav":
+            fmt = "gray" if self.grayscale else "rgb24"
+            kwargs = {**self._imageio_read_kwargs, "format": fmt}
+
+            def _fill_from(reader) -> None:
+                if hasattr(reader, "read_batch_into"):
+                    reader.read_batch_into(rem_inds, rem_out, **kwargs)
+                    return
+                for k, idx in enumerate(rem_inds):
+                    img = reader.read(index=idx, **kwargs)
+                    if img is None:
+                        raise IndexError(f"Failed to read frame index {idx}.")
+                    if self.grayscale:
+                        img_2d = img[..., 0] if img.ndim == 3 else img
+                        np.copyto(rem_out[k, :, :, 0], img_2d)
+                    else:
+                        np.copyto(rem_out[k], img)
+
+            if self.keep_open:
+                if self._open_reader is None:
+                    self._open_reader = iio.imopen(
+                        self.filename, "r", plugin=self._imageio_plugin
+                    )
+                _fill_from(self._open_reader)
+            else:
+                with iio.imopen(
+                    self.filename, "r", plugin=self._imageio_plugin
+                ) as reader:
+                    _fill_from(reader)
+            return out[:n]
+
+        if self.plugin == "opencv":
+            reader, should_release = self._opencv_get_reader()
+            try:
+                for k, idx in enumerate(rem_inds):
+                    reader, img = self._opencv_read(reader, idx)
+                    if img is None:
+                        raise IndexError(f"Failed to read frame index {idx}.")
+                    if self.grayscale:
+                        if img.ndim == 2:
+                            np.copyto(rem_out[k, :, :, 0], img)
+                        elif (
+                            img.shape[-1] >= 3
+                            and rem_out[k, :, :, 0].flags["C_CONTIGUOUS"]
+                            and rem_out.dtype == np.uint8
+                        ):
+                            cv2.extractChannel(img, 2, dst=rem_out[k, :, :, 0])
+                        else:
+                            np.copyto(rem_out[k], _opencv_bgr_to_gray(img))
+                    else:
+                        if (
+                            img.ndim == 3
+                            and img.shape[-1] == 3
+                            and rem_out[k].flags["C_CONTIGUOUS"]
+                            and rem_out.dtype == np.uint8
+                        ):
+                            cv2.cvtColor(img, cv2.COLOR_BGR2RGB, dst=rem_out[k])
+                        else:
+                            np.copyto(rem_out[k], _opencv_bgr_to_rgb(img))
+            finally:
+                if should_release:
+                    reader.release()
+            return out[:n]
+
+        # FFMPEG or other plugins: copy from standard get_frames
+        imgs = self.get_frames(rem_inds)
+        if rem_out.shape[1:] != imgs.shape[1:]:
+            raise ValueError(
+                f"out frame shape {rem_out.shape[1:]} does not match "
+                f"video shape {imgs.shape[1:]}."
+            )
+        np.copyto(rem_out, imgs)
+        return out[:n]
 
     @_remote._redacting_errors()
     def get_frame(self, frame_idx: int, downscale: int = 1) -> np.ndarray:
@@ -1688,8 +2016,11 @@ class MediaVideo(VideoBackend):
                     return np.ascontiguousarray(first[None, ...])
                 out = np.empty((n, *first.shape), dtype=first.dtype)
                 out[0] = first
-                for k in range(1, n):
-                    out[k] = reader.read(index=frame_inds[k], **kwargs)
+                if hasattr(reader, "read_batch_into"):
+                    reader.read_batch_into(frame_inds[1:], out[1:], **kwargs)
+                else:
+                    for k in range(1, n):
+                        out[k] = reader.read(index=frame_inds[k], **kwargs)
                 return out
 
             if self.keep_open:
@@ -3376,3 +3707,10 @@ class CropVideoBackend(VideoBackend):
             Coordinates translated by ``+(x1, y1)`` (copy-based, NaN-preserving).
         """
         return uncrop_points(points, self.crop)
+
+
+from sleap_io.io.nvdec import (  # noqa: E402, F401
+    NVDECVideoReader,
+    is_nvdec_available,
+    probe_nvdec,
+)

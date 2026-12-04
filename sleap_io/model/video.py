@@ -701,6 +701,21 @@ class Video:
         self._ensure_open()
         return self.backend.get_frame(frame_idx, downscale=downscale)
 
+    def read_batch(self, frame_inds) -> np.ndarray:
+        """Read a batch of frames into a newly allocated `(N, H, W, C)` array."""
+        self._ensure_open()
+        return self.backend.read_batch(frame_inds)
+
+    def read_batch_into(self, frame_inds, out: np.ndarray) -> np.ndarray:
+        """Decode `frame_inds` directly into preallocated `(>=N, H, W, C)` `out`.
+
+        On :class:`MediaVideo` with ``plugin="pyav"``, eliminates per-batch
+        allocations and 4 KB ``mmap`` page faults (accepting CUDA-pinned host
+        buffers from PyTorch).
+        """
+        self._ensure_open()
+        return self.backend.read_batch_into(frame_inds, out)
+
     def get_frame_size(self, frame_idx: int) -> tuple[int, int]:
         """Return the full-resolution `(height, width)` of a single frame.
 
