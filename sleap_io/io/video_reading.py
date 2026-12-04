@@ -234,11 +234,12 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                     if fmt_name in _PYAV_Y_PLANE_FULL_RANGE:
                         np.copyto(dst_2d, y)
                         return
-                    if (
-                        "cv2" in sys.modules
-                        and dst_2d.dtype == np.uint8
-                        and dst_2d.flags["C_CONTIGUOUS"]
-                    ):
+                    if dst_2d.dtype != np.uint8:
+                        # `np.take(..., out=)` would first cast the (uninitialized)
+                        # buffer to uint8.
+                        np.copyto(dst_2d, _YUV_MPEG_TO_FULL_LUT.take(y))
+                        return
+                    if "cv2" in sys.modules and dst_2d.flags["C_CONTIGUOUS"]:
                         cv2.LUT(y, _YUV_MPEG_TO_FULL_LUT, dst=dst_2d)
                         return
                     np.take(_YUV_MPEG_TO_FULL_LUT, y, out=dst_2d)
@@ -770,6 +771,43 @@ def _fps_from_av_container(filename: str) -> float | None:
         return float(rate) if rate is not None else None
     finally:
         container.close()
+
+
+def _num_frames_from_av_container(filename: str) -> int:
+    """Read the number of frames of a (possibly remote) media video via pyav.
+
+    Only the container header is read; no frames are decoded.
+
+    Containers such as MP4, MOV and AVI store the frame count of each stream.
+    Matroska (MKV) and WebM do not, so for those the count is estimated as
+    `round(duration * frame rate)`, which is the estimate OpenCV reports as
+    `CAP_PROP_FRAME_COUNT` for the same files.
+
+    Args:
+        filename: A local path or remote URL of a media video.
+
+    Returns:
+        The number of frames, or 0 if the container has neither a frame count nor
+        a duration and frame rate to estimate it from.
+    """
+    import av
+
+    with av.open(filename) as container:
+        stream = container.streams.video[0]
+        n_frames = int(stream.frames)
+        if n_frames > 0:
+            return n_frames
+
+        rate = stream.average_rate or stream.guessed_rate
+        if stream.duration is not None:
+            duration = float(stream.duration * stream.time_base)
+        elif container.duration is not None:
+            duration = container.duration / av.time_base
+        else:  # pragma: no cover - defensive: raw streams with no duration
+            return 0
+        if not rate:  # pragma: no cover - defensive: no frame rate in the stream
+            return 0
+        return int(np.floor(duration * float(rate) + 0.5))
 
 
 def _to_single_channel(arr: np.ndarray) -> np.ndarray:
@@ -1439,12 +1477,12 @@ class MediaVideo(VideoBackend):
             will keep the reader open and cache it for subsequent calls which may
             enhance the performance of reading multiple frames.
         plugin: Video plugin to use. One of "opencv", "FFMPEG", or "pyav". If `None`,
-            will use the first available plugin in the order listed above, except
-            that a video whose codec is in `PYAV_PREFERRED_CODECS` (AV1) is read with
-            "pyav" whenever it is installed: OpenCV's wheels decode AV1 slowly on
-            Windows and, before opencv-python 4.14.0.94, not at all on Linux, and
-            the FFMPEG plugin is slow at random access. A plugin passed here or set
-            with `set_default_video_plugin` always wins.
+            will use the first one that is installed, in the order "pyav", "opencv",
+            "FFMPEG". pyav decodes on several threads, reads grayscale frames
+            straight from the luminance plane, and reads AV1, which OpenCV's wheels
+            decode slowly on Windows and, before opencv-python 4.14.0.94, not at all
+            on Linux. A plugin passed here or set with `set_default_video_plugin`
+            always wins.
     """
 
     plugin: str = attrs.field()
@@ -1546,16 +1584,16 @@ class MediaVideo(VideoBackend):
         if self.plugin == "opencv":
             return int(self.reader.get(cv2.CAP_PROP_FRAME_COUNT))
         if self.plugin == "pyav" and "av" in sys.modules:
+            # Read the container header directly: imageio's `improps` reports 0
+            # frames for containers without a frame count (MKV, WebM) and collects
+            # garbage when it closes the container. A file pyav cannot open falls
+            # through to imageio, which reports the error.
             try:
-                container = av.open(self.filename)
-                try:
-                    n_frames = int(container.streams.video[0].frames)
-                finally:
-                    container.close()
-                if n_frames > 0:
-                    return n_frames
-            except Exception:
-                pass
+                n_frames = _num_frames_from_av_container(self.filename)
+            except (av.FFmpegError, OSError, IndexError):
+                n_frames = 0
+            if n_frames > 0:
+                return n_frames
         props = iio.improps(self.filename, plugin=self.plugin)
         n_frames = props.n_images
         if np.isinf(n_frames):
@@ -1814,31 +1852,17 @@ class MediaVideo(VideoBackend):
             fmt = "gray" if self.grayscale else "rgb24"
             kwargs = {**self._imageio_read_kwargs, "format": fmt}
 
-            def _fill_from(reader) -> None:
-                if hasattr(reader, "read_batch_into"):
-                    reader.read_batch_into(rem_inds, rem_out, **kwargs)
-                    return
-                for k, idx in enumerate(rem_inds):
-                    img = reader.read(index=idx, **kwargs)
-                    if img is None:
-                        raise IndexError(f"Failed to read frame index {idx}.")
-                    if self.grayscale:
-                        img_2d = img[..., 0] if img.ndim == 3 else img
-                        np.copyto(rem_out[k, :, :, 0], img_2d)
-                    else:
-                        np.copyto(rem_out[k], img)
-
             if self.keep_open:
                 if self._open_reader is None:
                     self._open_reader = iio.imopen(
                         self.filename, "r", plugin=self._imageio_plugin
                     )
-                _fill_from(self._open_reader)
+                self._open_reader.read_batch_into(rem_inds, rem_out, **kwargs)
             else:
                 with iio.imopen(
                     self.filename, "r", plugin=self._imageio_plugin
                 ) as reader:
-                    _fill_from(reader)
+                    reader.read_batch_into(rem_inds, rem_out, **kwargs)
             return out[:n]
 
         if self.plugin == "opencv":
@@ -1848,6 +1872,13 @@ class MediaVideo(VideoBackend):
                     reader, img = self._opencv_read(reader, idx)
                     if img is None:
                         raise IndexError(f"Failed to read frame index {idx}.")
+                    # OpenCV allocates a new array instead of writing into a `dst`
+                    # of another size, which would leave `out` untouched.
+                    if img.shape[:2] != rem_out.shape[1:3]:
+                        raise ValueError(
+                            f"out frame shape {rem_out.shape[1:]} does not match "
+                            f"video shape {(*img.shape[:2], expected_c)}."
+                        )
                     if self.grayscale:
                         if img.ndim == 2:
                             np.copyto(rem_out[k, :, :, 0], img)
@@ -3707,10 +3738,3 @@ class CropVideoBackend(VideoBackend):
             Coordinates translated by ``+(x1, y1)`` (copy-based, NaN-preserving).
         """
         return uncrop_points(points, self.crop)
-
-
-from sleap_io.io.nvdec import (  # noqa: E402, F401
-    NVDECVideoReader,
-    is_nvdec_available,
-    probe_nvdec,
-)

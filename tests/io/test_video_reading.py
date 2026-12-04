@@ -1585,8 +1585,6 @@ def test_media_video_h264_defaults_to_pyav_over_opencv(
     centered_pair_low_quality_path, monkeypatch
 ):
     """Test default plugin order prioritizes pyav over opencv when av is available."""
-    import sys
-
     sio.set_default_video_plugin(None)
     if "av" in sys.modules:
         assert MediaVideo(centered_pair_low_quality_path).plugin == "pyav"

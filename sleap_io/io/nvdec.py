@@ -21,6 +21,9 @@ import numpy as np
 
 from sleap_io.io import _remote
 
+# Coverage: CI has no GPU, PyNvVideoCodec or PyTorch, so the code that needs them
+# is excluded with "pragma: no cover" and is tested on GPU hardware instead (run
+# `pytest tests/io/test_nvdec_and_fast_io.py` in an environment that has them).
 try:
     import PyNvVideoCodec as _nvc
 except ImportError:
@@ -28,7 +31,7 @@ except ImportError:
 
 try:
     import av as _av
-except ImportError:
+except ImportError:  # pragma: no cover - pyav is installed in the test environment
     _av = None
 
 
@@ -52,17 +55,16 @@ _FULL_RANGE_PIX_FMTS = frozenset(
 _GPU_LUT_CACHE: dict[int, Any] = {}
 
 
-def _import_torch():
+def _import_torch():  # pragma: no cover - only called when PyNvVideoCodec exists
     """Import torch lazily so non-NVDEC callers do not pay PyTorch import cost."""
     try:
         import torch
-
-        return torch
     except ImportError:
         return None
+    return torch
 
 
-def _get_gpu_lut_u8(gpu_id: int):
+def _get_gpu_lut_u8(gpu_id: int):  # pragma: no cover - needs CUDA + PyNvVideoCodec
     """Return the cached CUDA uint8 MPEG->full LUT tensor on `cuda:{gpu_id}`."""
     torch = _import_torch()
     if torch is None:
@@ -82,14 +84,14 @@ def is_nvdec_available(gpu_id: int = 0) -> bool:
     """Return True if `PyNvVideoCodec` and a CUDA device are available."""
     if _nvc is None:
         return False
-    torch = _import_torch()
-    if torch is None:
+    torch = _import_torch()  # pragma: no cover - needs CUDA + PyNvVideoCodec
+    if torch is None:  # pragma: no cover
         return False
-    try:
+    try:  # pragma: no cover
         return bool(
             torch.cuda.is_available() and 0 <= gpu_id < torch.cuda.device_count()
         )
-    except Exception:
+    except Exception:  # pragma: no cover
         return False
 
 
@@ -128,7 +130,15 @@ def probe_nvdec(
         return False, f"File not found: {path_str}", info
     if _nvc is None:
         return False, "PyNvVideoCodec is not installed", info
+    return _probe_nvdec_cuda(path_str, gpu_id)  # pragma: no cover - needs GPU
 
+
+def _probe_nvdec_cuda(  # pragma: no cover - needs CUDA + PyNvVideoCodec
+    path_str: str,
+    gpu_id: int,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Run the CUDA part of `probe_nvdec` (caps check and 1-frame decode)."""
+    info: dict[str, Any] = {}
     torch = _import_torch()
     if torch is None:
         return False, "PyTorch is not installed", info
@@ -209,23 +219,35 @@ def probe_nvdec(
                 usedevicememory=True,
                 outputColorType=_nvc.OutputColorType.NATIVE,
             )
-            got_frame = False
+            frame_dtype = None
             for pkt in dmx:
                 frames = dec.Decode(pkt)
                 if frames:
-                    got_frame = True
+                    frame_dtype = torch.from_dlpack(frames[0]).dtype
                     del frames
                     break
-            if not got_frame and hasattr(_nvc, "PacketData"):
+            if frame_dtype is None and hasattr(_nvc, "PacketData"):
                 try:
                     flushed = dec.Decode(_nvc.PacketData())
                     if flushed:
-                        got_frame = True
+                        frame_dtype = torch.from_dlpack(flushed[0]).dtype
                         del flushed
                 except Exception:
                     pass
-            if not got_frame:
+            if frame_dtype is None:
                 return False, "NVDEC synchronous probe yielded 0 frames", info
+            # The reader copies 8-bit planes and maps luminance through a
+            # 256-entry LUT. A 10/12-bit stream decodes to 16-bit planes, which
+            # would index the LUT out of bounds: a device-side assert that leaves
+            # the CUDA context unusable. The decoded frame is checked because the
+            # demuxer reports a bit depth of 8 for such streams (PyNvVideoCodec
+            # 2.2.4).
+            if frame_dtype != torch.uint8:
+                return (
+                    False,
+                    f"NVDEC reader only supports 8-bit video (decoded {frame_dtype})",
+                    info,
+                )
             return True, "OK", info
     except Exception as exc:
         first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
@@ -253,11 +275,9 @@ def _inspect_stream_properties(
             )
             first = next(container.decode(stream))
             fmt_name = first.format.name
-            is_full = (
-                fmt_name in _FULL_RANGE_PIX_FMTS
-                or getattr(first, "color_range", 0) == 2
-            )
-            color_range = "jpeg" if is_full else "mpeg"
+            # Same rule as the PyAV backend: the pixel format decides the range and
+            # the stream's color tags are ignored, so that both paths agree.
+            color_range = "jpeg" if fmt_name in _FULL_RANGE_PIX_FMTS else "mpeg"
             if grayscale is None:
                 if fmt_name in ("gray", "gray8"):
                     detected_gray = True
@@ -269,12 +289,16 @@ def _inspect_stream_properties(
             return height, width, detected_gray, color_range, n_frames
 
     # Fallback when av is not installed (uses MediaVideo with available plugin).
-    from sleap_io.io.video_reading import MediaVideo
+    from sleap_io.io.video_reading import MediaVideo  # pragma: no cover
 
-    backend = MediaVideo(filename, grayscale=grayscale, keep_open=False)
-    t, h, w, c = backend.shape
-    detected_gray = (c == 1) if grayscale is None else bool(grayscale)
-    return int(h), int(w), detected_gray, "mpeg", int(t)
+    backend = MediaVideo(  # pragma: no cover
+        filename, grayscale=grayscale, keep_open=False
+    )
+    t, h, w, c = backend.shape  # pragma: no cover
+    detected_gray = (  # pragma: no cover
+        (c == 1) if grayscale is None else bool(grayscale)
+    )
+    return int(h), int(w), detected_gray, "mpeg", int(t)  # pragma: no cover
 
 
 class NVDECVideoReader:
@@ -288,9 +312,21 @@ class NVDECVideoReader:
     ``read_batch_into`` path.
 
     Grayscale videos decode via ``OutputColorType.NATIVE`` (NV12 Y-plane) with
-    an exact 13-bit FFmpeg MPEG-to-full GPU LUT (0 LSB diff vs CPU PyAV).
+    an exact 13-bit FFmpeg MPEG-to-full GPU LUT (0 LSB diff vs CPU PyAV for
+    codecs with bit-exact decoding such as H.264 and HEVC).
     Color videos decode via ``OutputColorType.RGBP`` (preserving full/limited
     range automatically).
+
+    Only 8-bit streams are decoded with NVDEC; 10/12-bit streams fall back to
+    PyAV.
+
+    Note:
+        Color frames are converted to RGB by NVDEC, not by sleap-io, so they are
+        not bit-identical to the CPU backends. For standard-definition videos
+        (measured up to 720x576) the difference is rounding (up to 2 levels).
+        For HD videos (measured from 1280x720) NVDEC converts with the BT.709
+        matrix, while sleap-io's CPU backends always use BT.601, so saturated
+        colors differ by up to ~40 levels. Grayscale reads are not affected.
 
     Args:
         filename: Path to a local video file.
@@ -357,7 +393,7 @@ class NVDECVideoReader:
         else:
             ok, reason, info = probe_nvdec(self.filename, gpu_id=self.gpu_id)
             self.probe_info = info
-            if ok:
+            if ok:  # pragma: no cover - needs CUDA + PyNvVideoCodec
                 try:
                     self._open_nvdec()
                     self.using_nvdec = True
@@ -369,7 +405,7 @@ class NVDECVideoReader:
             else:
                 self.fallback_reason = reason
 
-        if not self.using_nvdec:
+        if not self.using_nvdec:  # pragma: no branch - CPU-only CI
             if strict:
                 raise RuntimeError(
                     f"NVDEC unavailable for '{self.filename}': {self.fallback_reason}"
@@ -379,11 +415,9 @@ class NVDECVideoReader:
     @property
     def backend_name(self) -> str:
         """Active decode backend name: ``'nvdec'`` or ``'pyav'`` (fallback)."""
-        if self.using_nvdec:
+        if self.using_nvdec:  # pragma: no cover - needs CUDA + PyNvVideoCodec
             return "nvdec"
-        if self._fallback_backend is not None:
-            return str(getattr(self._fallback_backend, "plugin", "pyav"))
-        return "pyav"
+        return str(self._fallback_backend.plugin)
 
     @property
     def num_frames(self) -> int:
@@ -393,18 +427,19 @@ class NVDECVideoReader:
         if self._fallback_backend is not None:
             self._num_frames_hint = int(self._fallback_backend.num_frames)
             return self._num_frames_hint
-        from sleap_io.io.video_reading import MediaVideo
+        # NVDEC is active and the container stores no frame count (MKV, WebM).
+        from sleap_io.io.video_reading import MediaVideo  # pragma: no cover
 
-        plugin = "pyav" if _av is not None else None
-        mv = MediaVideo(
+        plugin = "pyav" if _av is not None else None  # pragma: no cover
+        mv = MediaVideo(  # pragma: no cover
             self.filename,
             grayscale=self.grayscale,
             keep_open=False,
             **({"plugin": plugin} if plugin is not None else {}),
         )
-        self._num_frames_hint = int(mv.num_frames)
-        mv.close()
-        return self._num_frames_hint
+        self._num_frames_hint = int(mv.num_frames)  # pragma: no cover
+        mv.close()  # pragma: no cover
+        return self._num_frames_hint  # pragma: no cover
 
     @property
     def shape(self) -> tuple[int, int, int, int]:
@@ -423,7 +458,7 @@ class NVDECVideoReader:
         """Exit context manager and release decoder resources."""
         self.close()
 
-    def _open_nvdec(self) -> None:
+    def _open_nvdec(self) -> None:  # pragma: no cover - needs CUDA + PyNvVideoCodec
         """Initialize main-thread synchronous CreateDemuxer + CreateDecoder."""
         torch = _import_torch()
         with torch.cuda.device(self.gpu_id):
@@ -467,7 +502,7 @@ class NVDECVideoReader:
         from sleap_io.io.video_reading import MediaVideo
 
         kwargs: dict[str, Any] = {"grayscale": self.grayscale, "keep_open": True}
-        if _av is not None:
+        if _av is not None:  # pragma: no branch - pyav is installed in tests
             kwargs["plugin"] = "pyav"
         self._fallback_backend = MediaVideo(self.filename, **kwargs)
         self._fallback_next_idx = 0
@@ -475,12 +510,11 @@ class NVDECVideoReader:
     def reset(self) -> None:
         """Reset sequential read position back to frame 0."""
         self._closed = False
-        if self.using_nvdec:
+        if self.using_nvdec:  # pragma: no cover - needs CUDA + PyNvVideoCodec
             self._close_nvdec()
             self._open_nvdec()
         else:
-            if self._fallback_backend is not None:
-                self._fallback_backend.close()
+            self._fallback_backend.close()
             self._fallback_next_idx = 0
 
     def close(self) -> None:
@@ -489,11 +523,11 @@ class NVDECVideoReader:
             return
         self._closed = True
         self._close_nvdec()
-        if self._fallback_backend is not None:
+        if self._fallback_backend is not None:  # pragma: no branch - CPU-only CI
             self._fallback_backend.close()
         self._pinned_stage = None
 
-    def _decode_next_nvdec_raw(self):
+    def _decode_next_nvdec_raw(self):  # pragma: no cover - needs CUDA + PyNvVideoCodec
         """Return the next raw decoded PyNvVideoCodec frame, or None at EOF."""
         while not self._pending_frames:
             if self._eof:
@@ -520,7 +554,7 @@ class NVDECVideoReader:
         self._next_idx += 1
         return frame
 
-    def _copy_nvdec_frame_into(
+    def _copy_nvdec_frame_into(  # pragma: no cover - needs CUDA + PyNvVideoCodec
         self,
         raw_frame: Any,
         dst: Any,
@@ -548,7 +582,7 @@ class NVDECVideoReader:
                 dst.copy_(rgbp.permute(1, 2, 0))
         del t
 
-    def read_next_batch_gpu(
+    def read_next_batch_gpu(  # pragma: no cover - needs PyTorch
         self,
         batch_size: int,
         *,
@@ -560,7 +594,7 @@ class NVDECVideoReader:
         When NVDEC is active, frames remain entirely in GPU memory (zero PCIe
         transfers). When running on the CPU PyAV fallback, frames are decoded
         into a reusable pinned host buffer via ``read_batch_into`` and copied
-        asynchronously to GPU.
+        to GPU before returning.
 
         Args:
             batch_size: Maximum number of frames to decode.
@@ -639,17 +673,17 @@ class NVDECVideoReader:
             )
         host_np = self._pinned_stage.numpy()
         self._fallback_backend.read_batch_into(inds, host_np[:n])
+        # Blocking host-to-device copies: the pinned buffer is reused by the next
+        # call, so an asynchronous copy still queued behind other GPU work would
+        # read frames of the next batch.
         host_t = self._pinned_stage[:n]
         if layout == "NCHW":
-            buf[:n].copy_(
-                host_t.to(device, non_blocking=use_pin).permute(0, 3, 1, 2),
-                non_blocking=use_pin,
-            )
+            buf[:n].copy_(host_t.to(device).permute(0, 3, 1, 2))
         else:
-            buf[:n].copy_(host_t, non_blocking=use_pin)
+            buf[:n].copy_(host_t)
         return inds, buf[:n]
 
-    def iter_batches_gpu(
+    def iter_batches_gpu(  # pragma: no cover - needs PyTorch
         self,
         batch_size: int,
         *,
@@ -706,7 +740,15 @@ class NVDECVideoReader:
 
         if not self.using_nvdec:
             return self._fallback_backend.read_batch_into(inds, out)
+        return self._read_batch_into_nvdec(inds, out)  # pragma: no cover - needs GPU
 
+    def _read_batch_into_nvdec(  # pragma: no cover - needs CUDA + PyNvVideoCodec
+        self,
+        inds: list[int],
+        out: np.ndarray,
+    ) -> np.ndarray:
+        """Decode `inds` with NVDEC into `out` (sequential decode, bulk D2H copy)."""
+        n = len(inds)
         torch = _import_torch()
         # Normalize negative indices if any
         if any(i < 0 for i in inds):
