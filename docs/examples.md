@@ -1156,22 +1156,31 @@ print(sio.get_default_video_plugin())  # "FFMPEG"
 
     | Backend | Install | Speed | Notes |
     |---------|---------|-------|-------|
-    | **PyAV** (`pyav`) | `pip install sleap-io[pyav]` | Fastest for reading frames in order | Default when installed. Decodes on several threads |
-    | **OpenCV** (`opencv`) | `pip install sleap-io[opencv]` | Fast | Default when PyAV is not installed. May have platform-specific issues |
-    | **FFMPEG** (`FFMPEG`) | Bundled (always available) | Moderate | Default when neither is installed. Slow at random access |
+    | **OpenCV** (`opencv`) | `pip install sleap-io[opencv]` | Fast | Default when installed. May have platform-specific issues |
+    | **FFMPEG** (`FFMPEG`) | Bundled (always available) | Moderate | Default when OpenCV is not installed. Slow at random access |
+    | **PyAV** (`pyav`) | `pip install sleap-io[pyav]` | Fastest for reading frames in order | Opt-in. Decodes on several threads |
 
 !!! note "Which backend is used by default"
 
     When no plugin is set, sleap-io uses the first installed backend in the order
-    PyAV, OpenCV, FFMPEG. Before 0.10 the order was OpenCV, FFMPEG, PyAV (with PyAV
-    first only for AV1). Call `sio.set_default_video_plugin("opencv")` to keep
-    reading with OpenCV.
+    OpenCV, FFMPEG, PyAV. Installing PyAV does not change which backend reads
+    your videos (apart from AV1, below).
+
+!!! tip "Reading faster with PyAV"
+
+    In our measurements on H.264 video, PyAV reads frames in order about 2-4x
+    faster than OpenCV, and reads frames at random positions 10-20% slower. To
+    use it, pass `plugin="pyav"` to `sio.load_video()` or call
+    `sio.set_default_video_plugin("pyav")`. Its pixel values can differ from
+    OpenCV's by a level or two, and for MKV files, which store no frame count,
+    both estimate the number of frames from the duration and frame rate.
 
 !!! note "AV1 videos"
 
-    OpenCV's wheels decode AV1 with libaom on Windows (4-6x slower than PyAV's
-    libdav1d, for sequential reads and seeks alike) and, before opencv-python
-    4.14.0.94, cannot decode it at all on Linux. Install PyAV
+    When no plugin is set, AV1 videos are read with PyAV whenever it is installed,
+    even if OpenCV is too. OpenCV's wheels decode AV1 with libaom on Windows (4-6x
+    slower than PyAV's libdav1d, for sequential reads and seeks alike) and, before
+    opencv-python 4.14.0.94, cannot decode it at all on Linux. Install PyAV
     (`pip install sleap-io[pyav]`) to read AV1 at full speed.
 
 Choose which backend to use when encoding frames in `.pkg.slp` files with `sio.save_slp()`.

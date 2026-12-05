@@ -58,27 +58,35 @@ def _make_synthetic_mp4(
     return path
 
 
-def test_default_plugin_prioritizes_pyav_over_opencv(tmp_path, monkeypatch):
-    """When av is installed, default plugin selection chooses pyav over opencv."""
+def test_pyav_is_opt_in(tmp_path):
+    """PyAV is used when asked for, not because it is installed."""
     pytest.importorskip("av")
+    pytest.importorskip("cv2")
     clip = _make_synthetic_mp4(tmp_path / "synth_gray.mp4", n_frames=8)
 
     sio.set_default_video_plugin(None)
     video = sio.load_video(clip)
     try:
         assert isinstance(video.backend, MediaVideo)
+        assert video.backend.plugin == "opencv"
+    finally:
+        video.close()
+
+    video = sio.load_video(clip, plugin="pyav")
+    try:
         assert video.backend.plugin == "pyav"
     finally:
         video.close()
 
-    # Fallback to opencv when av is absent.
-    if "cv2" in sys.modules:
-        monkeypatch.delitem(sys.modules, "av", raising=False)
-        backend = MediaVideo(clip.as_posix())
+    sio.set_default_video_plugin("pyav")
+    try:
+        video = sio.load_video(clip)
         try:
-            assert backend.plugin == "opencv"
+            assert video.backend.plugin == "pyav"
         finally:
-            backend.close()
+            video.close()
+    finally:
+        sio.set_default_video_plugin(None)
 
 
 @pytest.mark.parametrize("color", [False, True])
@@ -323,11 +331,10 @@ def test_num_frames_without_container_frame_count(tmp_path, ext, codec):
         finally:
             opencv_backend.close()
 
-    # The default plugin (pyav) reads these containers too.
+    # The default plugin reads these containers too.
     sio.set_default_video_plugin(None)
     default_backend = MediaVideo(clip.as_posix())
     try:
-        assert default_backend.plugin == "pyav"
         assert default_backend.num_frames == 12
         assert default_backend.get_frames([0, 11]).shape == (2, 64, 80, 1)
     finally:

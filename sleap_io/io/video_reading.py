@@ -387,11 +387,11 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                 self._next_idx += 1
 
 
-# Track available backends (populated on module import; ordered by default priority)
+# Track available backends (populated on module import)
 _AVAILABLE_VIDEO_BACKENDS = {
-    "pyav": "av" in sys.modules,
     "opencv": "cv2" in sys.modules,
     "FFMPEG": "imageio_ffmpeg" in sys.modules,
+    "pyav": "av" in sys.modules,
 }
 
 _AVAILABLE_IMAGE_BACKENDS = {
@@ -1477,12 +1477,14 @@ class MediaVideo(VideoBackend):
             will keep the reader open and cache it for subsequent calls which may
             enhance the performance of reading multiple frames.
         plugin: Video plugin to use. One of "opencv", "FFMPEG", or "pyav". If `None`,
-            will use the first one that is installed, in the order "pyav", "opencv",
-            "FFMPEG". pyav decodes on several threads, reads grayscale frames
-            straight from the luminance plane, and reads AV1, which OpenCV's wheels
-            decode slowly on Windows and, before opencv-python 4.14.0.94, not at all
-            on Linux. A plugin passed here or set with `set_default_video_plugin`
-            always wins.
+            will use the first available plugin in the order listed above, except
+            that a video whose codec is in `PYAV_PREFERRED_CODECS` (AV1) is read with
+            "pyav" whenever it is installed: OpenCV's wheels decode AV1 slowly on
+            Windows and, before opencv-python 4.14.0.94, not at all on Linux, and
+            the FFMPEG plugin is slow at random access. A plugin passed here or set
+            with `set_default_video_plugin` always wins. "pyav" is the fastest
+            plugin for reading frames in order, but it is opt-in: pass
+            `plugin="pyav"` or call `set_default_video_plugin("pyav")`.
     """
 
     plugin: str = attrs.field()
@@ -1515,15 +1517,21 @@ class MediaVideo(VideoBackend):
             else:
                 return _default_video_plugin
 
-        # Auto-detect based on what's available: prioritize pyav (multi-threaded
-        # libav with direct Y-plane extraction and native AV1 support, 2.5x-15x
-        # faster than OpenCV on high-res/MPEG-4 streams) over opencv and FFMPEG.
-        if "av" in sys.modules:
+        # Auto-detect based on what's available. pyav is opt-in (apart from the
+        # codecs OpenCV reads badly): it is faster at reading frames in order, but
+        # OpenCV stays the default so that existing pipelines read the same pixels
+        # and frame counts as before.
+        if (
+            not _remote._is_url(self.filename)
+            and _probe_video_codec(self.filename) in PYAV_PREFERRED_CODECS
+        ):
             return "pyav"
-        elif "cv2" in sys.modules:
+        if "cv2" in sys.modules:
             return "opencv"
         elif "imageio_ffmpeg" in sys.modules:
             return "FFMPEG"
+        elif "av" in sys.modules:
+            return "pyav"
         else:
             # Enhanced error message with installation instructions
             raise ImportError(
@@ -1532,8 +1540,8 @@ class MediaVideo(VideoBackend):
                 "If you see this error, try reinstalling sleap-io:\n"
                 "  pip install --force-reinstall sleap-io\n\n"
                 "Alternative backends:\n"
-                "  pyav (recommended): pip install sleap-io[pyav]\n"
-                "  opencv:             pip install sleap-io[opencv]\n\n"
+                "  opencv (fastest):  pip install sleap-io[opencv]\n"
+                "  pyav (balanced):   pip install sleap-io[pyav]\n\n"
                 "For more information, see: https://io.sleap.ai"
             )
 
