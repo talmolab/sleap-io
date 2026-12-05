@@ -64,7 +64,7 @@ Video support works out of the box via `imageio-ffmpeg`. Optional extras provide
 | Extra | Purpose |
 |-------|---------|
 | `opencv` | Faster video backend |
-| `pyav` | Fastest video backend (the default when installed) |
+| `pyav` | Opt-in video backend, fastest for reading frames in order |
 | `mat` | LEAP `.mat` file support |
 | `polars` | Fast DataFrame operations |
 | `all` | All of the above |

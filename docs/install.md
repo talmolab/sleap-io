@@ -394,8 +394,8 @@ sleap-io uses optional dependencies for specific features:
 
 | Extra | Packages | Purpose |
 |-------|----------|---------|
-| `opencv` | `opencv-python` | Fast video backend; the default when `pyav` is not installed |
-| `pyav` | `av` | Fastest video backend and the default when installed; required for loading remote media video over `http`/`https` |
+| `opencv` | `opencv-python` | Fast video backend; the default when installed |
+| `pyav` | `av` | Opt-in video backend, the fastest for reading frames in order; reads AV1; required for loading remote media video over `http`/`https` |
 | `cloud` | `s3fs`, `gcsfs`, `adlfs` | Load `.slp` from cloud-storage URLs (`s3://`, `gs://`/`gcs://`, `az://`/`abfs://`) |
 | `mat` | `pymatreader` | LEAP `.mat` file support |
 | `polars` | `polars`, `pyarrow` | Fast dataframe operations |

@@ -82,7 +82,7 @@ for start in range(0, n, 32):
     ...  # Use `batch` before the next call overwrites it
 ```
 
-The buffer needs at least as many rows as there are frame indices, and the height, width and channels of the video. The returned array is a view of the first `len(frame_inds)` rows. Media videos read with PyAV or OpenCV are decoded straight into the buffer; other backends read the frames first and copy them in.
+The buffer needs at least as many rows as there are frame indices, and the height, width and channels of the video. The returned array is a view of the first `len(frame_inds)` rows. Media videos read with PyAV or OpenCV are decoded straight into the buffer; other backends read the frames first and copy them in. PyAV (`plugin="pyav"`) is the fastest for this.
 
 ### Reduced-size reads
 
@@ -180,7 +180,7 @@ Available plugins and their aliases:
 | `FFMPEG` | `"FFMPEG"`, `"ffmpeg"`, `"imageio-ffmpeg"`, `"imageio_ffmpeg"` |
 | `pyav` | `"pyav"`, `"av"` |
 
-With no plugin set, a media video is read with the first one that is installed, in the order `pyav`, `opencv`, `FFMPEG`.
+With no plugin set, a media video is read with the first one that is installed, in the order `opencv`, `FFMPEG`, `pyav` (AV1 videos are read with `pyav` whenever it is installed). `pyav` is the fastest at reading frames in order, but it is only used when you ask for it.
 
 ### GPU decoding with NVDEC
 
