@@ -30,11 +30,20 @@ from sleap_io.io.video_reading import (
     MediaVideo,
     TiffVideo,
     VideoBackend,
+    _frame_timestamps,
     _has_tiff_orientation,
     _probe_video_codec,
 )
 from sleap_io.transform.frame import crop_frame
-from tests.fixtures.videos import AV1_SQUARE_SIZE, AV1_SQUARE_STEP, AV1_VIDEO_FRAMES
+from tests.fixtures.videos import (
+    AV1_SQUARE_SIZE,
+    AV1_SQUARE_STEP,
+    AV1_VIDEO_FRAMES,
+    VFR_VIDEO_FRAMES,
+    vfr_marker,
+    vfr_pts_ms,
+    write_marker_video,
+)
 
 try:
     import cv2
@@ -3915,3 +3924,267 @@ def test_fast_decode_helpers_and_fallback_branches(
         assert flipped.flags["C_CONTIGUOUS"]
         assert flipped.shape[-1] == 3
         emb.close()
+
+
+def _decoded_markers(path: str) -> list[int]:
+    """Indices shown by every frame of a marker video, decoded in order by pyav."""
+    av = pytest.importorskip("av")
+    with av.open(path) as container:
+        return [vfr_marker(f.to_ndarray(format="gray")) for f in container.decode()]
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_media_video_frame_timestamps_option(vfr_video_path, plugin):
+    """`frame_timestamps`: MP4 by default, MKV when asked for ("scan"), or never.
+
+    Without the timestamps, frames are found from the frame rate: other frames
+    than the ones asked for in this video, and an estimated MKV frame count.
+    """
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    is_mkv = vfr_video_path.endswith(".mkv")
+    order = [80, 3, 60, 21, 45, 89]
+
+    def read(mode):
+        video = sio.load_video(
+            vfr_video_path, plugin=plugin, grayscale=True, frame_timestamps=mode
+        )
+        try:
+            assert video.backend.frame_timestamps == mode
+            markers = []
+            for i in order:
+                try:
+                    markers.append(vfr_marker(video[i]))
+                except IndexError:
+                    markers.append(None)
+            return len(video), markers, video.backend._timestamps() is not None
+        finally:
+            video.close()
+
+    n, markers, used = read("scan")
+    assert (n, markers, used) == (VFR_VIDEO_FRAMES, order, True)
+
+    n, markers, used = read("auto")
+    assert used == (not is_mkv)
+    if not is_mkv:
+        assert (n, markers) == (VFR_VIDEO_FRAMES, order)
+
+    n, markers, used = read("off")
+    assert not used
+    assert markers != order or n != VFR_VIDEO_FRAMES
+
+    with pytest.raises(ValueError):
+        MediaVideo(vfr_video_path, plugin=plugin, frame_timestamps="always")
+
+    # The FFMPEG plugin resamples to a constant frame rate: never read for it.
+    ffmpeg = MediaVideo(vfr_video_path, plugin="FFMPEG", frame_timestamps="scan")
+    assert ffmpeg._timestamps() is None
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+@pytest.mark.parametrize("keep_open", [True, False])
+def test_media_video_vfr_frames(vfr_video_path, plugin, keep_open):
+    """Frames of a variable frame rate video are the same in any read order.
+
+    Without the timestamps of every frame, seeking assumes a constant frame rate
+    and lands on other frames, and MKV frame counts are estimated.
+    """
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    n = VFR_VIDEO_FRAMES
+    backend = MediaVideo(
+        vfr_video_path,
+        plugin=plugin,
+        grayscale=True,
+        keep_open=keep_open,
+        frame_timestamps="scan",
+    )
+    try:
+        assert backend.num_frames == n
+
+        # Backwards, far ahead, around the dropped frame and the change of rate.
+        order = [n - 1, 0, 60, 21, 20, 19, 44, 45, 46, 89, 3, 70, 71, 2]
+        for frame_idx in order:
+            assert vfr_marker(backend.get_frame(frame_idx)) == frame_idx
+
+        inds = [80, 5, 5, 46, 30]
+        assert [vfr_marker(f) for f in backend.get_frames(inds)] == inds
+        buf = np.empty((len(inds), 96, 128, 1), dtype=np.uint8)
+        got = backend.read_batch_into(inds, buf)
+        assert [vfr_marker(f) for f in got] == inds
+
+        frames = backend.get_frames(list(range(n)))
+        assert [vfr_marker(f) for f in frames] == list(range(n))
+    finally:
+        backend.close()
+
+    # Color reads, with grayscale detected from the first frame read.
+    backend = MediaVideo(
+        vfr_video_path, plugin=plugin, keep_open=keep_open, frame_timestamps="scan"
+    )
+    try:
+        assert [vfr_marker(f) for f in backend.get_frames([77, 12])] == [77, 12]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_media_video_vfr_seek_lands_after_frame(tmp_path, plugin):
+    """Frames just before a change to a lower frame rate, read after later ones.
+
+    OpenCV seeks by its own (average) frame rate and lands after those frames; the
+    read starts again from earlier.
+    """
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    n = 150
+    pts = [round(i * 1000 / 30) for i in range(75)]
+    pts += [pts[-1] + round((k + 1) * 1000 / 15) for k in range(n - 75)]
+    path = write_marker_video(tmp_path / "two_rates.mp4", pts)
+    backend = MediaVideo(path, plugin=plugin, grayscale=True)
+    try:
+        for frame_idx in [149, 120, 60, 20, 140, 74, 75]:
+            assert vfr_marker(backend.get_frame(frame_idx)) == frame_idx
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_media_video_one_frame_mkv(tmp_path, plugin):
+    """The single frame of an MKV can be read again (OpenCV reopens the file)."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    path = write_marker_video(tmp_path / "one.mkv", [0])
+    backend = MediaVideo(path, plugin=plugin, grayscale=True, frame_timestamps="scan")
+    try:
+        assert backend.num_frames == 1
+        for _ in range(3):
+            assert vfr_marker(backend.get_frame(0)) == 0
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_media_video_vfr_undecodable_leading_frames(tmp_path, plugin):
+    """A video cut at a keyframe of an open GOP starts with frames none can decode.
+
+    They are stored, with timestamps, but decoders drop them, so they are not
+    frames of the video.
+    """
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    av = pytest.importorskip("av")
+    source = write_marker_video(
+        tmp_path / "open_gop.mkv",
+        vfr_pts_ms(),
+        codec="libx265",
+        height=160,
+        width=160,
+        gop_size=12,
+    )
+    path = tmp_path / "cut.mkv"
+    with av.open(source) as src, av.open(path.as_posix(), "w") as dst:
+        in_stream = src.streams.video[0]
+        out_stream = dst.add_stream_from_template(in_stream)
+        keyframes = 0
+        for packet in src.demux(in_stream):
+            if packet.size == 0:
+                continue
+            keyframes += packet.is_keyframe
+            if keyframes >= 2:
+                packet.stream = out_stream
+                dst.mux(packet)
+
+    expected = _decoded_markers(path.as_posix())
+    with av.open(path.as_posix()) as container:
+        n_packets = sum(p.size > 0 for p in container.demux(video=0))
+    assert len(expected) < n_packets  # The leading frames are dropped.
+    assert len(_frame_timestamps(path.as_posix(), "scan")) == len(expected)
+
+    backend = MediaVideo(
+        path.as_posix(), plugin=plugin, grayscale=True, frame_timestamps="scan"
+    )
+    try:
+        assert backend.num_frames == len(expected)
+        for frame_idx in [len(expected) - 1, 0, 40, 10]:
+            assert vfr_marker(backend.get_frame(frame_idx)) == expected[frame_idx]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_media_video_vfr_edit_list(tmp_path, plugin):
+    """An MP4 cut without re-encoding starts at its edit list, not its first packet.
+
+    `ffmpeg -ss ... -c copy` keeps the packets from the keyframe before the cut and
+    marks those before it as discarded, which are not frames of the video.
+    """
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    import subprocess
+
+    import imageio_ffmpeg
+
+    source = write_marker_video(tmp_path / "source.mp4", vfr_pts_ms())
+    path = tmp_path / "cut.mp4"
+    subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-ss", "1.0"]
+        + ["-i", source, "-c", "copy", path.as_posix()],
+        check=True,
+    )
+    expected = _decoded_markers(path.as_posix())
+    assert expected[0] > 0  # The video starts after the cut.
+
+    backend = MediaVideo(path.as_posix(), plugin=plugin, grayscale=True)
+    try:
+        assert backend.num_frames == len(expected)
+        for frame_idx in [len(expected) - 1, 0, len(expected) // 2, 1]:
+            assert vfr_marker(backend.get_frame(frame_idx)) == expected[frame_idx]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_media_video_vfr_read_past_end(vfr_video_path, plugin):
+    """A read past the last frame of a variable frame rate video raises."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    backend = MediaVideo(
+        vfr_video_path, plugin=plugin, grayscale=True, frame_timestamps="scan"
+    )
+    try:
+        buf = np.empty((1, 96, 128, 1), dtype=np.uint8)
+        with pytest.raises(IndexError):
+            backend.read_batch_into([VFR_VIDEO_FRAMES], buf)
+        assert vfr_marker(backend.read_batch_into([7], buf)[0]) == 7
+    finally:
+        backend.close()
+
+
+def test_pyav_vfr_second_frame_first(vfr_video_path):
+    """The second frame read first (the first one is decoded on the way)."""
+    backend = MediaVideo(
+        vfr_video_path, plugin="pyav", grayscale=True, frame_timestamps="scan"
+    )
+    try:
+        buf = np.empty((1, 96, 128, 1), dtype=np.uint8)
+        assert vfr_marker(backend.read_batch_into([1], buf)[0]) == 1
+        assert vfr_marker(backend.read_batch_into([0], buf)[0]) == 0
+    finally:
+        backend.close()
+
+
+def test_media_video_vfr_pickle_keeps_timestamps(vfr_video_path):
+    """A pickled backend keeps the timestamps it read (no second scan)."""
+    backend = MediaVideo(
+        vfr_video_path, plugin="pyav", grayscale=True, frame_timestamps="scan"
+    )
+    try:
+        assert backend.num_frames == VFR_VIDEO_FRAMES
+        clone = pickle.loads(pickle.dumps(backend))
+        assert clone._frame_ts_checked
+        assert len(clone._frame_ts) == VFR_VIDEO_FRAMES
+        assert vfr_marker(clone.get_frame(50)) == 50
+        clone.close()
+    finally:
+        backend.close()

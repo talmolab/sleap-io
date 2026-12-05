@@ -182,6 +182,29 @@ Available plugins and their aliases:
 
 With no plugin set, a media video is read with the first one that is installed, in the order `opencv`, `FFMPEG`, `pyav` (AV1 videos are read with `pyav` whenever it is installed). `pyav` is the fastest at reading frames in order, but it is only used when you ask for it.
 
+### Variable frame rate videos
+
+In some videos the frames are not evenly spaced in time: phone recordings, recordings that dropped frames, screen recordings. Frame `k` of such a video is the `k`-th frame shown, which is what reading the video from the start returns. Seeking by an index alone assumes a constant frame rate, so OpenCV, PyAV and FFmpeg all land on other frames when they jump to a frame in these videos, and the frame count of an MKV (whose header has none) is estimated from its duration.
+
+When PyAV is installed, the `opencv` and `pyav` plugins and [`NVDECVideoReader`](#sleap_io.NVDECVideoReader) can find frames by the timestamp of every frame instead, which lands on the exact frame and gives the exact frame count. The timestamps are read from the file's index, without reading the frames themselves. The `frame_timestamps` option says when:
+
+| `frame_timestamps` | MP4 and MOV | MKV and WebM |
+|---|---|---|
+| `"auto"` (default) | Read when the header does not show evenly spaced frames (a frame count that matches the duration and frame rate). Only the index in the file header is read: about 10 ms and 2 MB for an hour of video, whatever the file size. | Not read: frames are found from the frame rate, and the frame count is estimated. |
+| `"scan"` | Always read. | Read. These formats have no index of their frames, so the header of every frame is read, skipping its data: about 1% of a large file, in parallel. About 2 s for an hour of 1080p video (108,000 frames, 45 GB) on an NVMe SSD. |
+| `"off"` | Not read. | Not read. |
+
+```python
+video = sio.load_video("recording.mkv", frame_timestamps="scan")
+```
+
+The timestamps are checked against what FFmpeg reads at the start, middle and end of the video, and not used if they differ. They are cached per file for the rest of the session and kept when a video is pickled. AVI files (which store no timestamps) and videos opened from a URL are never read this way. The option is not saved with labels files.
+
+Videos cut without re-encoding (`ffmpeg -ss ... -c copy`) and videos that start with frames no decoder can decode (a stream cut at an open-GOP keyframe) are handled: those frames are not counted, as reading the video in order skips them too.
+
+!!! note
+    The `FFMPEG` plugin reads variable frame rate video at a constant frame rate, repeating or dropping frames, so its frames and frame count differ from the other plugins for these videos. Without PyAV installed, the `opencv` plugin seeks by frame rate as before.
+
 ### GPU decoding with NVDEC
 
 [`NVDECVideoReader`](#sleap_io.NVDECVideoReader) decodes a local video on an NVIDIA GPU. It needs [PyNvVideoCodec](https://pypi.org/project/PyNvVideoCodec/) and PyTorch with CUDA, neither of which sleap-io installs. It is a separate reader, not a `Video` backend: frames are read in order, either as CUDA tensors or into a NumPy buffer.
@@ -195,7 +218,7 @@ with sio.NVDECVideoReader("video.mp4") as reader:
 
 Before decoding, the reader checks that the GPU can decode the video. When it cannot (no GPU, an unsupported codec or pixel format, 10-bit video), it reads with PyAV on the CPU instead and `fallback_reason` says why; pass `strict=True` to raise an error instead. `sio.probe_nvdec(path)` runs the same check on its own.
 
-Frames are identical to the ones PyAV reads, in grayscale and in color, for codecs that every decoder decodes to the same pixels (H.264, HEVC, VP9). Color video is decoded on the GPU when it is 4:2:0 with an even width and height, which nearly all video is; otherwise it is read with PyAV. Frames are decoded in order: reading a frame before the last one read, or far ahead of it, seeks to the keyframe before it. Videos whose container has no index or no evenly spaced timestamps (some AVI files, variable frame rate) are decoded from the start instead.
+Frames are identical to the ones PyAV reads, in grayscale and in color, for codecs that every decoder decodes to the same pixels (H.264, HEVC, VP9). Color video is decoded on the GPU when it is 4:2:0 with an even width and height, which nearly all video is; otherwise it is read with PyAV. Frames are decoded in order: reading a frame before the last one read, or far ahead of it, seeks to the keyframe before it. Variable frame rate videos are sought by the timestamp of every frame (see [above](#variable-frame-rate-videos)). Videos whose container has no index or no timestamps to seek by (AVI files with B-frames) are decoded from the start instead.
 
 ## Embedded videos
 

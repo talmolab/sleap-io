@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import threading
@@ -18,6 +19,9 @@ import tifffile
 from PIL import Image
 
 from sleap_io.io import _remote
+from sleap_io.io._video_index import FRAME_TIMESTAMP_MODES
+from sleap_io.io._video_index import FrameTimestamps as _FrameTimestamps
+from sleap_io.io._video_index import frame_timestamps as _frame_timestamps
 from sleap_io.transform.frame import crop_frame
 from sleap_io.transform.points import crop_points, uncrop_points
 
@@ -117,6 +121,13 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             if kwargs.get("constant_framerate") is None and self._unreliable_pts():
                 kwargs["constant_framerate"] = False
             return super().read(thread_type=thread_type, **kwargs)
+
+        def _timestamps(self) -> _FrameTimestamps | None:
+            """Timestamps of every frame, to seek by (set by `MediaVideo`).
+
+            None for videos that are sought from the frame rate.
+            """
+            return self.__dict__.get("_timestamps_cache")
 
         def _unreliable_pts(self) -> bool:
             """Whether frame timestamps cannot be used to seek in this video.
@@ -381,6 +392,10 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
 
         def _seek(self, index: int, *, constant_framerate: bool = True) -> None:
             """Seek so that the next decoded frame is the one at `index`."""
+            timestamps = self._timestamps()
+            if timestamps is not None and index != self._next_idx:
+                self._seek_to_timestamp(index, timestamps)
+                return
             if not constant_framerate:
                 # imageio decodes forward or restarts from frame 0 here, which
                 # starts a new iterator, so there is nothing stale to read from.
@@ -423,6 +438,44 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             for _ in range(index - keyframe_index):
                 next(self._decoder)
                 self._next_idx += 1
+
+        def _seek_to_timestamp(self, index: int, timestamps: _FrameTimestamps) -> None:
+            """Seek to the frame at `index` by its timestamp (variable frame rate).
+
+            Seeks to the last keyframe at or before the frame, by timestamp, and
+            decodes until a frame has the frame's timestamp, so no frame rate is
+            assumed. Frames shown after a keyframe in display order are decoded
+            from it, so the frame is always reached from that keyframe.
+
+            Raises:
+                IndexError: If `index` is past the last frame, or no decoded frame
+                    has the frame's timestamp.
+            """
+            if index >= len(timestamps):
+                raise IndexError(f"Frame index {index} out of range.")
+            if self._next_idx == 0:
+                # As imageio does: decode once before the first seek, or the frames
+                # come out corrupt.
+                next(self._decoder)
+                self._next_idx = 1
+                if index == 1:
+                    return
+            target = int(timestamps.pts[index])
+            self._container.seek(
+                timestamps.keyframe_at_or_before(target), stream=self._video_stream
+            )
+            decoder = self._container.decode(video=0)
+            frame = next(decoder, None)
+            while frame is not None and frame.pts < target:
+                frame = next(decoder, None)
+            if frame is None or frame.pts != target:  # pragma: no cover
+                # Defensive: the timestamps come from this file's packets, and the
+                # frames before the first one decoded are left out of them.
+                raise IndexError(
+                    f"Frame index {index} could not be decoded at its timestamp."
+                )
+            self._decoder = itertools.chain([frame], decoder)
+            self._next_idx = index
 
 
 # Track available backends (populated on module import)
@@ -1523,9 +1576,27 @@ class MediaVideo(VideoBackend):
             with `set_default_video_plugin` always wins. "pyav" is the fastest
             plugin for reading frames in order, but it is opt-in: pass
             `plugin="pyav"` or call `set_default_video_plugin("pyav")`.
+        frame_timestamps: When to read the timestamp of every frame, to find
+            frames exactly in videos whose frames are not evenly spaced in time
+            (variable frame rate); needs pyav. `"auto"` (the default) reads them
+            from the index of MP4 and MOV files whose header does not show
+            evenly spaced frames, which takes milliseconds. `"scan"` also reads
+            them for MKV and WebM, which have no such index: the header of every
+            frame is read (about 1% of a large file, about 2 s per hour of video
+            on an SSD), which also makes their frame counts exact. `"off"` never
+            reads them: frames are found from the frame rate.
     """
 
     plugin: str = attrs.field()
+    frame_timestamps: str = attrs.field(
+        default="auto", validator=attrs.validators.in_(FRAME_TIMESTAMP_MODES)
+    )
+    _frame_ts: _FrameTimestamps | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
+    _frame_ts_checked: bool = attrs.field(
+        default=False, init=False, repr=False, eq=False
+    )
 
     @plugin.validator
     def _validate_plugin(self, attribute, value):
@@ -1535,6 +1606,30 @@ class MediaVideo(VideoBackend):
         object.__setattr__(self, attribute.name, normalized)
 
     EXTS = ("mp4", "avi", "mov", "mj2", "mkv")
+
+    def _timestamps(self) -> _FrameTimestamps | None:
+        """Timestamps of every frame, if `frame_timestamps` calls for them.
+
+        Read once per backend (and cached per file) when pyav is installed, for
+        the "opencv" and "pyav" plugins. The "FFMPEG" plugin resamples variable
+        frame rate video to a constant one, so its frames do not correspond to
+        these timestamps.
+        """
+        if not self._frame_ts_checked:
+            self._frame_ts = (
+                _frame_timestamps(self.filename, mode=self.frame_timestamps)
+                if self.plugin in ("opencv", "pyav")
+                else None
+            )
+            self._frame_ts_checked = True
+        return self._frame_ts
+
+    def _imopen(self):
+        """Open the video with imageio, passing the pyav plugin the timestamps."""
+        reader = iio.imopen(self.filename, "r", plugin=self._imageio_plugin)
+        if self.plugin == "pyav":
+            reader._timestamps_cache = self._timestamps()
+        return reader
 
     @plugin.default
     def _default_plugin(self) -> str:
@@ -1613,20 +1708,27 @@ class MediaVideo(VideoBackend):
                 if self.plugin == "opencv":
                     self._open_reader = cv2.VideoCapture(self.filename)
                 elif self.plugin == "pyav" or self.plugin == "FFMPEG":
-                    self._open_reader = iio.imopen(
-                        self.filename, "r", plugin=self._imageio_plugin
-                    )
+                    self._open_reader = self._imopen()
             return self._open_reader
         else:
             if self.plugin == "opencv":
                 return cv2.VideoCapture(self.filename)
             elif self.plugin == "pyav" or self.plugin == "FFMPEG":
-                return iio.imopen(self.filename, "r", plugin=self._imageio_plugin)
+                return self._imopen()
 
     @property
     @_remote._redacting_errors()
     def num_frames(self) -> int:
-        """Number of frames in the video."""
+        """Number of frames in the video.
+
+        For videos whose header has no frame count (MKV) or whose frames may not
+        be evenly spaced in time, this is the number of timestamps in the file when
+        pyav is installed, which reading every frame confirms. Otherwise it is the
+        count in the header, or an estimate from the duration and frame rate.
+        """
+        timestamps = self._timestamps()
+        if timestamps is not None:
+            return len(timestamps)
         if self.plugin == "opencv":
             return int(self.reader.get(cv2.CAP_PROP_FRAME_COUNT))
         if self.plugin == "pyav" and "av" in sys.modules:
@@ -1738,6 +1840,9 @@ class MediaVideo(VideoBackend):
             A tuple of `(reader, img)`: the capture to keep reading with, and the frame
             in BGR order, or None if it could not be read.
         """
+        timestamps = self._timestamps()
+        if timestamps is not None:
+            return self._opencv_read_by_timestamp(reader, frame_idx, timestamps)
         if reader.get(cv2.CAP_PROP_POS_FRAMES) == frame_idx:
             success, img = reader.read()
             return reader, (img if success else None)
@@ -1752,6 +1857,86 @@ class MediaVideo(VideoBackend):
             reader.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             success, img = reader.read()
         return reader, (img if success else None)
+
+    def _opencv_read_by_timestamp(
+        self,
+        reader: cv2.VideoCapture,
+        frame_idx: int,
+        timestamps: _FrameTimestamps,
+    ) -> tuple[cv2.VideoCapture, np.ndarray | None]:
+        """Read one frame with OpenCV, finding it by its timestamp.
+
+        OpenCV numbers frames by their time and its frame rate when it seeks, so in
+        a video whose frames are not evenly spaced it lands on another frame than
+        the one asked for. Here the frame OpenCV landed on is identified from the
+        time it reports (`CAP_PROP_POS_MSEC`), and reading continues from there.
+
+        Args:
+            reader: The OpenCV capture to read with.
+            frame_idx: Index of frame to read.
+            timestamps: Timestamps of every frame of the video.
+
+        Returns:
+            A tuple of `(reader, img)`, as `_opencv_read` returns.
+        """
+        if not 0 <= frame_idx < len(timestamps):
+            return reader, None
+
+        def _position_after_read() -> int | None:
+            return timestamps.index_of_msec(reader.get(cv2.CAP_PROP_POS_MSEC))
+
+        def _next_index() -> int | None:
+            if reader.get(cv2.CAP_PROP_POS_FRAMES) == 0:
+                return 0
+            last = _position_after_read()
+            return None if last is None else last + 1
+
+        def _read_forward(position: int) -> np.ndarray | None:
+            # A failed grab makes the read fail too.
+            for _ in range(frame_idx - position):
+                reader.grab()
+            success, img = reader.read()
+            return img if success and _position_after_read() == frame_idx else None
+
+        # Frames just ahead of the current position are read without seeking.
+        position = _next_index()
+        if position is not None and 0 <= frame_idx - position <= 16:
+            img = _read_forward(position)
+            if img is not None:
+                return reader, img
+
+        # Seek to (or before) the frame's time, find where OpenCV landed, and read
+        # on from there. Seek earlier if it landed after the frame.
+        margin_ms = 0.0
+        for _ in range(8):
+            seek_ms = max(0.0, float(timestamps.msec[frame_idx]) - margin_ms)
+            reader.set(cv2.CAP_PROP_POS_MSEC, seek_ms)
+            if reader.grab():
+                landed = _position_after_read()
+                if landed is not None and landed <= frame_idx:
+                    img = _read_forward(landed + 1) if landed < frame_idx else None
+                    if landed == frame_idx:
+                        success, img = reader.retrieve()
+                        img = img if success else None
+                    if img is not None:
+                        return reader, img
+            else:
+                # OpenCV cannot read again after some seeks (a one-frame video):
+                # continue with a new capture.
+                reader.release()
+                reader = cv2.VideoCapture(self.filename)
+                if self.keep_open:
+                    self._open_reader = reader
+            if seek_ms == 0.0:
+                break
+            margin_ms = margin_ms * 2 + 1000.0
+
+        # Last resort: read every frame from the start.
+        reader.release()
+        reader = cv2.VideoCapture(self.filename)
+        if self.keep_open:
+            self._open_reader = reader
+        return reader, _read_forward(0)
 
     def _opencv_get_reader(self) -> tuple[cv2.VideoCapture, bool]:
         """Return `(reader, should_release)` for an OpenCV read."""
@@ -1790,7 +1975,7 @@ class MediaVideo(VideoBackend):
 
         if self.keep_open:
             return _read_from(self.reader)
-        with iio.imopen(self.filename, "r", plugin=self._imageio_plugin) as reader:
+        with self._imopen() as reader:
             return _read_from(reader)
 
     def _read_frame_pyav_gray(self, frame_idx: int) -> np.ndarray:
@@ -1799,7 +1984,7 @@ class MediaVideo(VideoBackend):
         if self.keep_open:
             img = self.reader.read(index=frame_idx, **kwargs)
         else:
-            with iio.imopen(self.filename, "r", plugin=self._imageio_plugin) as reader:
+            with self._imopen() as reader:
                 img = reader.read(index=frame_idx, **kwargs)
         if img is None:
             raise IndexError(f"Failed to read frame index {frame_idx}.")
@@ -1852,11 +2037,9 @@ class MediaVideo(VideoBackend):
 
         if self.keep_open:
             if self._open_reader is None:
-                self._open_reader = iio.imopen(
-                    self.filename, "r", plugin=self._imageio_plugin
-                )
+                self._open_reader = self._imopen()
             return _read_from(self._open_reader)
-        with iio.imopen(self.filename, "r", plugin=self._imageio_plugin) as reader:
+        with self._imopen() as reader:
             return _read_from(reader)
 
     @_remote._redacting_errors()
@@ -1926,14 +2109,10 @@ class MediaVideo(VideoBackend):
 
             if self.keep_open:
                 if self._open_reader is None:
-                    self._open_reader = iio.imopen(
-                        self.filename, "r", plugin=self._imageio_plugin
-                    )
+                    self._open_reader = self._imopen()
                 self._open_reader.read_batch_into(rem_inds, rem_out, **kwargs)
             else:
-                with iio.imopen(
-                    self.filename, "r", plugin=self._imageio_plugin
-                ) as reader:
+                with self._imopen() as reader:
                     reader.read_batch_into(rem_inds, rem_out, **kwargs)
             return out[:n]
 
@@ -2071,9 +2250,7 @@ class MediaVideo(VideoBackend):
             if self.keep_open:
                 img = self.reader.read(index=frame_idx, **self._imageio_read_kwargs)
             else:
-                with iio.imopen(
-                    self.filename, "r", plugin=self._imageio_plugin
-                ) as reader:
+                with self._imopen() as reader:
                     img = reader.read(index=frame_idx, **self._imageio_read_kwargs)
             success = img is not None
 
@@ -2133,14 +2310,10 @@ class MediaVideo(VideoBackend):
 
             if self.keep_open:
                 if self._open_reader is None:
-                    self._open_reader = iio.imopen(
-                        self.filename, "r", plugin=self._imageio_plugin
-                    )
+                    self._open_reader = self._imopen()
                 return _read_from(self._open_reader)
             else:
-                with iio.imopen(
-                    self.filename, "r", plugin=self._imageio_plugin
-                ) as reader:
+                with self._imopen() as reader:
                     return _read_from(reader)
         raise ValueError(f"Unknown plugin: {self.plugin}")
 
