@@ -167,6 +167,7 @@ nav:
     - Rendering: rendering.md
     - Transforms: transforms.md
     - Virtual cropping: cropping.md
+    - The ~/.sleap folder: sleap-home.md
   - Reference:
     - Model:
       - model/index.md
