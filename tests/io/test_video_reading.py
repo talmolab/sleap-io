@@ -1969,6 +1969,17 @@ def test_preferred_backend_warning(centered_pair_low_quality_path, monkeypatch):
         sio.set_default_video_plugin(original)
 
 
+@pytest.mark.skipif("av" not in sys.modules, reason="pyav is not installed")
+def test_media_video_defaults_to_pyav_as_last_resort(
+    centered_pair_low_quality_path, monkeypatch
+):
+    """Test that pyav is the default only when OpenCV and FFMPEG are missing."""
+    sio.set_default_video_plugin(None)
+    for module in ["cv2", "imageio_ffmpeg"]:
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    assert MediaVideo(centered_pair_low_quality_path).plugin == "pyav"
+
+
 def test_no_video_backends_error(monkeypatch):
     """Test error message when no video backends are available."""
     import sys
