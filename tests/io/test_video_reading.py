@@ -31,7 +31,6 @@ from sleap_io.io.video_reading import (
     TiffVideo,
     VideoBackend,
     _frame_timestamps,
-    _FrameTimestamps,
     _has_tiff_orientation,
     _probe_video_codec,
 )
@@ -3934,89 +3933,52 @@ def _decoded_markers(path: str) -> list[int]:
         return [vfr_marker(f.to_ndarray(format="gray")) for f in container.decode()]
 
 
-def test_frame_timestamps_skipped_for_constant_frame_rate(
-    centered_pair_low_quality_path, tmp_path
-):
-    """Videos whose header shows evenly spaced frames are not scanned."""
-    pytest.importorskip("av")
-    assert _frame_timestamps(centered_pair_low_quality_path) is None
-    assert _frame_timestamps("https://example.com/video.mp4") is None
-    assert _frame_timestamps((tmp_path / "missing.mp4").as_posix()) is None
-    assert _frame_timestamps(["a.mp4"]) is None
-    audio_only = tmp_path / "audio.mp4"
-    av = pytest.importorskip("av")
-    with av.open(audio_only.as_posix(), "w") as container:
-        stream = container.add_stream("aac", rate=8000)
-        frame = av.AudioFrame(format="fltp", layout="mono", samples=1024)
-        frame.sample_rate = 8000
-        for plane in frame.planes:
-            plane.update(bytes(plane.buffer_size))
-        for packet in stream.encode(frame):
-            container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-    assert _frame_timestamps(audio_only.as_posix()) is None
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_media_video_frame_timestamps_option(vfr_video_path, plugin):
+    """`frame_timestamps`: MP4 by default, MKV when asked for ("scan"), or never.
 
-    # A constant frame rate MKV is scanned: its header has no frame count.
-    mkv = write_marker_video(
-        tmp_path / "cfr.mkv", [round(i * 1000 / 30) for i in range(30)]
-    )
-    timestamps = _frame_timestamps(mkv)
-    assert timestamps is not None
-    assert len(timestamps) == 30
+    Without the timestamps, frames are found from the frame rate: other frames
+    than the ones asked for in this video, and an estimated MKV frame count.
+    """
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    is_mkv = vfr_video_path.endswith(".mkv")
+    order = [80, 3, 60, 21, 45, 89]
 
-    # AVI is never scanned, even with frames that are not evenly spaced.
-    avi = write_marker_video(tmp_path / "vfr.avi", vfr_pts_ms())
-    assert _frame_timestamps(avi) is None
+    def read(mode):
+        video = sio.load_video(
+            vfr_video_path, plugin=plugin, grayscale=True, frame_timestamps=mode
+        )
+        try:
+            assert video.backend.frame_timestamps == mode
+            markers = []
+            for i in order:
+                try:
+                    markers.append(vfr_marker(video[i]))
+                except IndexError:
+                    markers.append(None)
+            return len(video), markers, video.backend._timestamps() is not None
+        finally:
+            video.close()
 
+    n, markers, used = read("scan")
+    assert (n, markers, used) == (VFR_VIDEO_FRAMES, order, True)
 
-def test_frame_timestamps_shared_timestamp(tmp_path):
-    """Two frames with the same timestamp cannot be told apart by it."""
-    av = pytest.importorskip("av")
-    source = write_marker_video(tmp_path / "source.mkv", vfr_pts_ms(30))
-    path = tmp_path / "shared.mkv"
-    with av.open(source) as src, av.open(path.as_posix(), "w") as dst:
-        in_stream = src.streams.video[0]
-        out_stream = dst.add_stream_from_template(in_stream)
-        for packet in src.demux(in_stream):
-            if packet.size == 0:
-                continue
-            if packet.pts == vfr_pts_ms(30)[11]:
-                packet.pts = vfr_pts_ms(30)[10]
-            packet.stream = out_stream
-            dst.mux(packet)
-    with av.open(path.as_posix()) as container:
-        pts = [p.pts for p in container.demux(video=0) if p.size]
-    assert len(pts) != len(set(pts))
-    assert _frame_timestamps(path.as_posix()) is None
+    n, markers, used = read("auto")
+    assert used == (not is_mkv)
+    if not is_mkv:
+        assert (n, markers) == (VFR_VIDEO_FRAMES, order)
 
+    n, markers, used = read("off")
+    assert not used
+    assert markers != order or n != VFR_VIDEO_FRAMES
 
-def test_frame_timestamps_of_vfr_video(vfr_video_path):
-    """The timestamps of a variable frame rate video, in display order."""
-    timestamps = _frame_timestamps(vfr_video_path)
-    assert isinstance(timestamps, _FrameTimestamps)
-    assert len(timestamps) == VFR_VIDEO_FRAMES
-    assert np.all(np.diff(timestamps.pts) > 0)
-    np.testing.assert_allclose(timestamps.msec, vfr_pts_ms(), atol=0.5)
-    assert set(timestamps.keyframe_pts) <= set(timestamps.pts)
-    assert timestamps.keyframe_pts[0] == timestamps.pts[0]
+    with pytest.raises(ValueError):
+        MediaVideo(vfr_video_path, plugin=plugin, frame_timestamps="always")
 
-    # The same object is returned for the same file (cached per file).
-    assert _frame_timestamps(vfr_video_path) is timestamps
-
-    for index in (0, 19, 20, 50, VFR_VIDEO_FRAMES - 1):
-        pts = int(timestamps.pts[index])
-        assert timestamps.index_of_pts(pts) == index
-        assert timestamps.index_of_msec(float(timestamps.msec[index])) == index
-        assert timestamps.seconds(index) == pytest.approx(vfr_pts_ms()[index] / 1000)
-        keyframe = timestamps.keyframe_at_or_before(pts)
-        assert keyframe is not None and keyframe <= pts
-    assert timestamps.index_of_pts(int(timestamps.pts[1]) - 1) is None
-    assert timestamps.index_of_pts(int(timestamps.pts[-1]) + 1) is None
-    # Between two frames (the dropped one), and far outside the video.
-    assert timestamps.index_of_msec(float(timestamps.msec[19]) + 33.0) is None
-    assert timestamps.index_of_msec(-1000.0) is None
-    assert timestamps.keyframe_at_or_before(int(timestamps.pts[0]) - 1) is None
+    # The FFMPEG plugin resamples to a constant frame rate: never read for it.
+    ffmpeg = MediaVideo(vfr_video_path, plugin="FFMPEG", frame_timestamps="scan")
+    assert ffmpeg._timestamps() is None
 
 
 @pytest.mark.parametrize("plugin", ["opencv", "pyav"])
@@ -4031,7 +3993,11 @@ def test_media_video_vfr_frames(vfr_video_path, plugin, keep_open):
         pytest.importorskip("cv2")
     n = VFR_VIDEO_FRAMES
     backend = MediaVideo(
-        vfr_video_path, plugin=plugin, grayscale=True, keep_open=keep_open
+        vfr_video_path,
+        plugin=plugin,
+        grayscale=True,
+        keep_open=keep_open,
+        frame_timestamps="scan",
     )
     try:
         assert backend.num_frames == n
@@ -4053,7 +4019,9 @@ def test_media_video_vfr_frames(vfr_video_path, plugin, keep_open):
         backend.close()
 
     # Color reads, with grayscale detected from the first frame read.
-    backend = MediaVideo(vfr_video_path, plugin=plugin, keep_open=keep_open)
+    backend = MediaVideo(
+        vfr_video_path, plugin=plugin, keep_open=keep_open, frame_timestamps="scan"
+    )
     try:
         assert [vfr_marker(f) for f in backend.get_frames([77, 12])] == [77, 12]
     finally:
@@ -4087,7 +4055,7 @@ def test_media_video_one_frame_mkv(tmp_path, plugin):
     if plugin == "opencv":
         pytest.importorskip("cv2")
     path = write_marker_video(tmp_path / "one.mkv", [0])
-    backend = MediaVideo(path, plugin=plugin, grayscale=True)
+    backend = MediaVideo(path, plugin=plugin, grayscale=True, frame_timestamps="scan")
     try:
         assert backend.num_frames == 1
         for _ in range(3):
@@ -4131,9 +4099,11 @@ def test_media_video_vfr_undecodable_leading_frames(tmp_path, plugin):
     with av.open(path.as_posix()) as container:
         n_packets = sum(p.size > 0 for p in container.demux(video=0))
     assert len(expected) < n_packets  # The leading frames are dropped.
-    assert len(_frame_timestamps(path.as_posix())) == len(expected)
+    assert len(_frame_timestamps(path.as_posix(), "scan")) == len(expected)
 
-    backend = MediaVideo(path.as_posix(), plugin=plugin, grayscale=True)
+    backend = MediaVideo(
+        path.as_posix(), plugin=plugin, grayscale=True, frame_timestamps="scan"
+    )
     try:
         assert backend.num_frames == len(expected)
         for frame_idx in [len(expected) - 1, 0, 40, 10]:
@@ -4179,7 +4149,9 @@ def test_media_video_vfr_read_past_end(vfr_video_path, plugin):
     """A read past the last frame of a variable frame rate video raises."""
     if plugin == "opencv":
         pytest.importorskip("cv2")
-    backend = MediaVideo(vfr_video_path, plugin=plugin, grayscale=True)
+    backend = MediaVideo(
+        vfr_video_path, plugin=plugin, grayscale=True, frame_timestamps="scan"
+    )
     try:
         buf = np.empty((1, 96, 128, 1), dtype=np.uint8)
         with pytest.raises(IndexError):
@@ -4191,7 +4163,9 @@ def test_media_video_vfr_read_past_end(vfr_video_path, plugin):
 
 def test_pyav_vfr_second_frame_first(vfr_video_path):
     """The second frame read first (the first one is decoded on the way)."""
-    backend = MediaVideo(vfr_video_path, plugin="pyav", grayscale=True)
+    backend = MediaVideo(
+        vfr_video_path, plugin="pyav", grayscale=True, frame_timestamps="scan"
+    )
     try:
         buf = np.empty((1, 96, 128, 1), dtype=np.uint8)
         assert vfr_marker(backend.read_batch_into([1], buf)[0]) == 1
@@ -4202,7 +4176,9 @@ def test_pyav_vfr_second_frame_first(vfr_video_path):
 
 def test_media_video_vfr_pickle_keeps_timestamps(vfr_video_path):
     """A pickled backend keeps the timestamps it read (no second scan)."""
-    backend = MediaVideo(vfr_video_path, plugin="pyav", grayscale=True)
+    backend = MediaVideo(
+        vfr_video_path, plugin="pyav", grayscale=True, frame_timestamps="scan"
+    )
     try:
         assert backend.num_frames == VFR_VIDEO_FRAMES
         clone = pickle.loads(pickle.dumps(backend))

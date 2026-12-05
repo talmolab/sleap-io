@@ -849,7 +849,9 @@ def test_nvdec_reader_vfr(vfr_video_path, color):
     seek does not notice.
     """
     n = VFR_VIDEO_FRAMES
-    with NVDECVideoReader(vfr_video_path, grayscale=not color) as reader:
+    with NVDECVideoReader(
+        vfr_video_path, grayscale=not color, frame_timestamps="scan"
+    ) as reader:
         assert reader.num_frames == n
         for inds in ([n - 1, 60, 30], [5, 4], [21, 20, 19], [70, 71, 45, 44], [0]):
             assert [vfr_marker(f) for f in reader.read_batch(inds)] == inds

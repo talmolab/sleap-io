@@ -348,11 +348,11 @@ class NVDECVideoReader:
 
     Frames are decoded in order. A read behind the decoder, or more than a few
     hundred frames ahead of it, seeks to the keyframe before the frame. Seeking
-    finds frame indices from timestamps: for videos whose frames may not be evenly
-    spaced in time (variable frame rate) and MKV, from the timestamp of every
-    frame, read once from the file (see `sleap_io.io.video_reading`). Videos with
-    no timestamps to seek by, or without a container index, are decoded from the
-    start instead.
+    finds frame indices from timestamps: from the timestamp of every frame when
+    ``frame_timestamps`` reads them (variable frame rate MP4 and MOV by default,
+    MKV with ``"scan"``), else from the first timestamp and the frame rate.
+    Videos with no timestamps to seek by, or without a container index, are
+    decoded from the start instead.
 
     Args:
         filename: Path to a local video file.
@@ -366,6 +366,9 @@ class NVDECVideoReader:
             ``RuntimeError`` instead of falling back to CPU PyAV.
         cuda_stream: Optional raw CUDA stream pointer (``int``) to bind to the
             NVDEC decoder. Defaults to PyTorch's current stream on ``gpu_id``.
+        frame_timestamps: When to read the timestamp of every frame, to find
+            frames exactly in variable frame rate video: ``"auto"``, ``"scan"`` or
+            ``"off"``, as for :class:`~sleap_io.io.video_reading.MediaVideo`.
     """
 
     def __init__(
@@ -377,6 +380,7 @@ class NVDECVideoReader:
         use_nvdec: bool | None = None,
         strict: bool = False,
         cuda_stream: int | None = None,
+        frame_timestamps: str = "auto",
     ) -> None:
         """Initialize the video reader with optional hardware NVDEC decoding."""
         self.filename: str = (
@@ -397,9 +401,10 @@ class NVDECVideoReader:
         self.channels: int = 1 if self.grayscale else 3
         # Timestamps of every frame, for videos whose frames may not be evenly
         # spaced in time (and MKV, whose header has no frame count).
-        from sleap_io.io.video_reading import _frame_timestamps
+        from sleap_io.io._video_index import frame_timestamps as read_timestamps
 
-        self._timestamps = _frame_timestamps(self.filename)
+        self.frame_timestamps: str = frame_timestamps
+        self._timestamps = read_timestamps(self.filename, mode=frame_timestamps)
         if self._timestamps is not None:
             self._num_frames_hint = len(self._timestamps)
         # The container stores a frame count (it is not an estimate).
@@ -565,7 +570,11 @@ class NVDECVideoReader:
         """Open CPU PyAV MediaVideo fallback backend."""
         from sleap_io.io.video_reading import MediaVideo
 
-        kwargs: dict[str, Any] = {"grayscale": self.grayscale, "keep_open": True}
+        kwargs: dict[str, Any] = {
+            "grayscale": self.grayscale,
+            "keep_open": True,
+            "frame_timestamps": self.frame_timestamps,
+        }
         if _av is not None:  # pragma: no branch - pyav is installed in tests
             kwargs["plugin"] = "pyav"
         self._fallback_backend = MediaVideo(self.filename, **kwargs)
