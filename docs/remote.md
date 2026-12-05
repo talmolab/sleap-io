@@ -176,6 +176,10 @@ labels = sio.load_slp(
 labels = sio.load_slp("https://example.com/labels.slp", stream_mode="download")
 ```
 
+Any folder works for `cache_storage`. For a stable per-user one, the shared SLEAP
+folder reserves `sio.sleap_home_path("io") / "cache"` (`~/.sleap/io/cache`; see
+[The ~/.sleap folder](sleap-home.md)).
+
 The `"auto"`/`"blockcache"` reads can be tuned with `block_size` (range block
 size, default 1 MiB) and `max_blocks` (in-memory LRU cap per open file,
 default 32 → ~32 MiB per file). For `"filecache"`, `cache_expiry` defaults to

@@ -145,6 +145,8 @@ __getattr__, __dir__, __all__ = lazy.attach(
         # Transform module
         "transform.core": ["Transform"],
         "transform.video": ["transform_labels", "transform_video"],
+        # Shared per-user SLEAP folder layout (~/.sleap)
+        "home": ["sleap_home", "sleap_home_path"],
     },
 )
 
