@@ -144,3 +144,98 @@ def av1_one_frame_video_path(tmp_path):
     skipped when pyav or an AV1 encoder is missing.
     """
     return _write_av1_video(tmp_path / "av1_one_frame.mp4", 1, gop_size=1)
+
+
+# Frames of the synthetic variable-frame-rate videos show their own index in binary,
+# as VFR_MARKER_BITS blocks of VFR_MARKER_BLOCK px along the top edge (bright = 1).
+VFR_MARKER_BITS = 8
+VFR_MARKER_BLOCK = 12
+VFR_VIDEO_FRAMES = 90
+
+
+def vfr_marker(frame: np.ndarray) -> int:
+    """Return the index a synthetic variable-frame-rate video frame shows.
+
+    Args:
+        frame: A frame of `(height, width)` or `(height, width, channels)`.
+    """
+    plane = frame[..., 0] if frame.ndim == 3 else frame
+    index = 0
+    for bit in range(VFR_MARKER_BITS):
+        x0 = bit * VFR_MARKER_BLOCK
+        block = plane[3 : VFR_MARKER_BLOCK - 3, x0 + 3 : x0 + VFR_MARKER_BLOCK - 3]
+        if block.mean() > 128:
+            index |= 1 << bit
+    return index
+
+
+def vfr_pts_ms(n_frames: int = VFR_VIDEO_FRAMES) -> list[int]:
+    """Timestamps in ms: 30 fps with one dropped frame (after frame 19), then 15 fps.
+
+    The dropped frame shifts every later frame by one from where a constant frame
+    rate puts it, and the change of rate halfway spaces the frames unevenly.
+    """
+    half = n_frames // 2
+    first = [round((i if i < 20 else i + 1) * 1000 / 30) for i in range(half)]
+    second = [first[-1] + round((k + 1) * 1000 / 15) for k in range(n_frames - half)]
+    return first + second
+
+
+def write_marker_video(
+    path,
+    pts_ms: list[int],
+    *,
+    codec: str = "libx264",
+    height: int = 96,
+    width: int = 128,
+    gop_size: int = 15,
+) -> str:
+    """Write a video whose frame `i` shows index `i` at timestamp `pts_ms[i]` ms.
+
+    Uses B-frames (3) and a keyframe every `gop_size` frames. The calling test is
+    skipped when pyav is missing.
+    """
+    from fractions import Fraction
+
+    av = pytest.importorskip("av")
+    texture = np.random.default_rng(1234).integers(40, 120, (height, width + 64))
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream(codec, rate=30)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.time_base = Fraction(1, 1000)
+        stream.time_base = Fraction(1, 1000)
+        if codec == "libx265":
+            stream.options = {
+                "crf": "18",
+                "preset": "ultrafast",
+                "x265-params": f"keyint={gop_size}:bframes=3:log-level=error",
+            }
+        else:
+            stream.options = {"crf": "18", "g": str(gop_size), "bf": "3"}
+        for i, pts in enumerate(pts_ms):
+            img = texture[:, (i * 3) % 64 : (i * 3) % 64 + width].astype(np.uint8)
+            for bit in range(VFR_MARKER_BITS):
+                x0 = bit * VFR_MARKER_BLOCK
+                img[:VFR_MARKER_BLOCK, x0 : x0 + VFR_MARKER_BLOCK] = (
+                    235 if (i >> bit) & 1 else 16
+                )
+            frame = av.VideoFrame.from_ndarray(img, format="gray")
+            frame.pts = pts
+            frame.time_base = Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return path.as_posix()
+
+
+@pytest.fixture(params=["mp4", "mkv"])
+def vfr_video_path(request, tmp_path):
+    """Path to a variable-frame-rate H.264 video (128x96, 90 frames), MP4 and MKV.
+
+    Frame `i` shows index `i` (see `vfr_marker`), at the timestamps of `vfr_pts_ms`.
+    The test is skipped when pyav is missing.
+    """
+    return write_marker_video(tmp_path / f"vfr.{request.param}", vfr_pts_ms())

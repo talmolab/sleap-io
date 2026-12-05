@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import itertools
 import os
 import sys
 import threading
@@ -117,6 +119,21 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             if kwargs.get("constant_framerate") is None and self._unreliable_pts():
                 kwargs["constant_framerate"] = False
             return super().read(thread_type=thread_type, **kwargs)
+
+        def _timestamps(self) -> _FrameTimestamps | None:
+            """Timestamps of every frame, if this video needs them to seek.
+
+            Read once per reader (and cached per file). None for videos whose
+            frames are evenly spaced, which are sought from the frame rate.
+            """
+            if "_timestamps_cache" not in self.__dict__:
+                filename = getattr(self.request, "filename", None)
+                self._timestamps_cache = (
+                    _frame_timestamps(filename, self._video_stream)
+                    if isinstance(filename, str)
+                    else None
+                )
+            return self._timestamps_cache
 
         def _unreliable_pts(self) -> bool:
             """Whether frame timestamps cannot be used to seek in this video.
@@ -381,6 +398,10 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
 
         def _seek(self, index: int, *, constant_framerate: bool = True) -> None:
             """Seek so that the next decoded frame is the one at `index`."""
+            timestamps = self._timestamps()
+            if timestamps is not None and index != self._next_idx:
+                self._seek_to_timestamp(index, timestamps)
+                return
             if not constant_framerate:
                 # imageio decodes forward or restarts from frame 0 here, which
                 # starts a new iterator, so there is nothing stale to read from.
@@ -423,6 +444,44 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             for _ in range(index - keyframe_index):
                 next(self._decoder)
                 self._next_idx += 1
+
+        def _seek_to_timestamp(self, index: int, timestamps: _FrameTimestamps) -> None:
+            """Seek to the frame at `index` by its timestamp (variable frame rate).
+
+            Seeks to the last keyframe at or before the frame, by timestamp, and
+            decodes until a frame has the frame's timestamp, so no frame rate is
+            assumed. Frames shown after a keyframe in display order are decoded
+            from it, so the frame is always reached from that keyframe.
+
+            Raises:
+                IndexError: If `index` is past the last frame, or no decoded frame
+                    has the frame's timestamp.
+            """
+            if index >= len(timestamps):
+                raise IndexError(f"Frame index {index} out of range.")
+            if self._next_idx == 0:
+                # As imageio does: decode once before the first seek, or the frames
+                # come out corrupt.
+                next(self._decoder)
+                self._next_idx = 1
+                if index == 1:
+                    return
+            target = int(timestamps.pts[index])
+            self._container.seek(
+                timestamps.keyframe_at_or_before(target), stream=self._video_stream
+            )
+            decoder = self._container.decode(video=0)
+            frame = next(decoder, None)
+            while frame is not None and frame.pts < target:
+                frame = next(decoder, None)
+            if frame is None or frame.pts != target:  # pragma: no cover
+                # Defensive: the timestamps come from this file's packets, and the
+                # frames before the first one decoded are left out of them.
+                raise IndexError(
+                    f"Frame index {index} could not be decoded at its timestamp."
+                )
+            self._decoder = itertools.chain([frame], decoder)
+            self._next_idx = index
 
 
 # Track available backends (populated on module import)
@@ -846,6 +905,209 @@ def _num_frames_from_av_container(filename: str) -> int:
         if not rate:  # pragma: no cover - defensive: no frame rate in the stream
             return 0
         return int(np.floor(duration * float(rate) + 0.5))
+
+
+class _FrameTimestamps:
+    """Presentation timestamps of every frame of a media video.
+
+    Frame `k` of the video is the `k`-th frame in display order, which is what
+    reading a video from the start returns. Its timestamp is `pts[k]`. Backends use
+    this to land exactly on a frame in videos whose frames are not evenly spaced in
+    time (variable frame rate), where a frame cannot be found from its index and
+    the frame rate.
+
+    Attributes:
+        pts: Timestamps of the frames in stream time base units, in display order
+            (increasing).
+        keyframe_pts: Timestamps of the keyframes, increasing. These include
+            keyframes before the first frame shown (cut by an edit list), from
+            which the first frames are decoded.
+        time_base: The time base of the stream, in seconds.
+        start_time: The start time of the stream, in stream time base units.
+        msec: Time of each frame in milliseconds from `start_time`, which is how
+            OpenCV reports the position of the frame it read last.
+    """
+
+    def __init__(
+        self,
+        pts: np.ndarray,
+        keyframe_pts: np.ndarray,
+        time_base,
+        start_time: int,
+    ) -> None:
+        """Store the timestamps and derive the time of each frame."""
+        self.pts = pts
+        self.keyframe_pts = keyframe_pts
+        self.time_base = time_base
+        self.start_time = start_time
+        self.msec = (pts - start_time).astype(np.float64) * (float(time_base) * 1000.0)
+
+    def __len__(self) -> int:
+        """Return the number of frames."""
+        return len(self.pts)
+
+    def index_of_pts(self, pts: int) -> int | None:
+        """Return the index of the frame with timestamp `pts`, if any."""
+        k = int(np.searchsorted(self.pts, pts))
+        return k if k < len(self.pts) and self.pts[k] == pts else None
+
+    def seconds(self, index: int) -> float:
+        """Return the time of frame `index` in seconds from the stream start."""
+        return float(self.msec[index]) / 1000.0
+
+    def keyframe_at_or_before(self, pts: int) -> int | None:
+        """Return the timestamp of the last keyframe at or before `pts`, if any."""
+        k = int(np.searchsorted(self.keyframe_pts, pts, side="right")) - 1
+        return int(self.keyframe_pts[k]) if k >= 0 else None
+
+    def index_of_msec(self, msec: float) -> int | None:
+        """Return the frame shown at `msec` milliseconds, as OpenCV reports it.
+
+        Returns:
+            The index of the frame whose time is within a quarter of a frame of
+            `msec`, or None if there is no such frame.
+        """
+        k = int(np.searchsorted(self.msec, msec))
+        candidates = [j for j in (k - 1, k) if 0 <= j < len(self.msec)]
+        best = min(candidates, key=lambda j: abs(self.msec[j] - msec))
+        neighbors = [
+            abs(self.msec[j] - self.msec[best])
+            for j in (best - 1, best + 1)
+            if 0 <= j < len(self.msec)
+        ]
+        tolerance = 0.25 * min(neighbors) if neighbors else 0.5
+        return best if abs(self.msec[best] - msec) <= tolerance else None
+
+
+def _timestamps_may_be_irregular(stream) -> bool:
+    """Whether the frames of a pyav video stream may not be evenly spaced in time.
+
+    Only the stream header is read. A stream is taken to be evenly spaced when the
+    header has a frame count (MP4, MOV, AVI) that matches its duration times its
+    frame rate, and its average frame rate matches its nominal one. Streams
+    without a frame count (MKV, WebM) may be irregular, and their frame count
+    is only an estimate.
+
+    Args:
+        stream: A pyav video stream.
+
+    Returns:
+        True if the timestamps of every frame should be read to access its frames.
+    """
+    n_frames = int(stream.frames)
+    average_rate, base_rate = stream.average_rate, stream.base_rate
+    if n_frames <= 0 or not average_rate or not base_rate:
+        return True
+    if stream.duration is not None:
+        expected = float(stream.duration * stream.time_base * base_rate)
+        if abs(expected - n_frames) >= 0.5:
+            return True
+    return abs(float(average_rate / base_rate) - 1.0) > 1e-3
+
+
+@functools.lru_cache(maxsize=32)
+def _scan_frame_timestamps(
+    path: str, size: int, mtime_ns: int
+) -> _FrameTimestamps | None:
+    """Read the timestamp of every frame of a local media video.
+
+    The container is demuxed without decoding. Cached by path, size and
+    modification time, so that each file is read once per process.
+
+    Args:
+        path: Absolute path to the video.
+        size: Size of the file in bytes (part of the cache key).
+        mtime_ns: Modification time of the file (part of the cache key).
+
+    Returns:
+        The timestamps, or None if a frame has no timestamp (AVI with B-frames, raw
+        streams) or two frames share one.
+    """
+    import av
+
+    pts: list[int] = []
+    keyframe_pts: list[int] = []
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        for packet in container.demux(stream):
+            # Empty packets flush the decoder.
+            if packet.size == 0:
+                continue
+            if packet.pts is None:  # pragma: no cover
+                # Defensive: MP4, MOV and MKV packets always have timestamps.
+                return None
+            # Keyframes cut by an edit list are where decoding starts for the
+            # first frames shown, so they count as keyframes, but not as frames.
+            if packet.is_keyframe:
+                keyframe_pts.append(int(packet.pts))
+            if not getattr(packet, "is_discard", False):
+                pts.append(int(packet.pts))
+        time_base = stream.time_base
+        start_time = int(stream.start_time or 0)
+    if not pts or not keyframe_pts:  # pragma: no cover
+        # Defensive: a video stream that opens has frames, the first of them a
+        # keyframe (a file with an empty video track does not open as video).
+        return None
+    pts_arr = np.sort(np.asarray(pts, dtype=np.int64))
+    if np.any(np.diff(pts_arr) <= 0):
+        return None
+
+    # A video that starts at a keyframe of an open GOP (cut from a longer stream)
+    # stores the frames shown just before that keyframe, but they cannot be
+    # decoded, and decoders drop them. Frames are shown in order, so the frames
+    # before the first one decoded are those.
+    with av.open(path) as container:
+        first = next(container.decode(video=0), None)
+    pts_arr = pts_arr[pts_arr >= first.pts]
+    if pts_arr[0] != first.pts:  # pragma: no cover
+        # Defensive: the first frame decoded comes from one of the packets.
+        return None
+    keyframe_arr = np.sort(np.asarray(keyframe_pts, dtype=np.int64))
+    return _FrameTimestamps(pts_arr, keyframe_arr, time_base, start_time)
+
+
+def _frame_timestamps(filename: str, stream=None) -> _FrameTimestamps | None:
+    """Return the timestamp of every frame of a video whose frame rate may vary.
+
+    Args:
+        filename: Path to a media video.
+        stream: The video stream of `filename` opened with pyav, if at hand, to
+            read its header from instead of opening the file again.
+
+    Returns:
+        The timestamps, or None when they are not needed or cannot be read: pyav
+        is not installed, `filename` is a URL (reading every timestamp would
+        download the whole file), the header shows evenly spaced frames, the file
+        is an AVI, the stream has no frames, or two frames share a timestamp.
+        Frames are then found from their index and the frame rate, as before.
+    """
+    if "av" not in sys.modules or not isinstance(filename, (str, Path)):
+        return None
+    filename = str(filename)
+    if _remote._is_url(filename):
+        return None
+    try:
+        stat = os.stat(filename)
+        if stream is None:
+            with av.open(filename) as container:
+                if not container.streams.video:
+                    return None
+                stream = container.streams.video[0]
+                irregular = _timestamps_may_be_irregular(stream)
+                is_avi = container.format.name == "avi"
+        else:
+            irregular = _timestamps_may_be_irregular(stream)
+            is_avi = stream.container.format.name == "avi"
+        # AVI stores no presentation timestamps: frame `k` is the `k`-th chunk,
+        # which seeking by frame rate already finds (with B-frames, the packet
+        # timestamps are not even in display order).
+        if not irregular or is_avi:
+            return None
+        return _scan_frame_timestamps(
+            os.path.abspath(filename), stat.st_size, stat.st_mtime_ns
+        )
+    except (av.FFmpegError, OSError):
+        return None
 
 
 def _to_single_channel(arr: np.ndarray) -> np.ndarray:
@@ -1526,6 +1788,12 @@ class MediaVideo(VideoBackend):
     """
 
     plugin: str = attrs.field()
+    _frame_ts: _FrameTimestamps | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
+    _frame_ts_checked: bool = attrs.field(
+        default=False, init=False, repr=False, eq=False
+    )
 
     @plugin.validator
     def _validate_plugin(self, attribute, value):
@@ -1535,6 +1803,24 @@ class MediaVideo(VideoBackend):
         object.__setattr__(self, attribute.name, normalized)
 
     EXTS = ("mp4", "avi", "mov", "mj2", "mkv")
+
+    def _timestamps(self) -> _FrameTimestamps | None:
+        """Timestamps of every frame, if this video needs them (variable frame rate).
+
+        Read once per backend (and cached per file) when pyav is installed, for
+        the "opencv" and "pyav" plugins. None for videos whose header shows evenly
+        spaced frames, whose frames are found from the frame rate. The "FFMPEG"
+        plugin resamples variable frame rate video to a constant one, so its frames
+        do not correspond to these timestamps.
+        """
+        if not self._frame_ts_checked:
+            self._frame_ts = (
+                _frame_timestamps(self.filename)
+                if self.plugin in ("opencv", "pyav")
+                else None
+            )
+            self._frame_ts_checked = True
+        return self._frame_ts
 
     @plugin.default
     def _default_plugin(self) -> str:
@@ -1626,7 +1912,16 @@ class MediaVideo(VideoBackend):
     @property
     @_remote._redacting_errors()
     def num_frames(self) -> int:
-        """Number of frames in the video."""
+        """Number of frames in the video.
+
+        For videos whose header has no frame count (MKV) or whose frames may not
+        be evenly spaced in time, this is the number of timestamps in the file when
+        pyav is installed, which reading every frame confirms. Otherwise it is the
+        count in the header, or an estimate from the duration and frame rate.
+        """
+        timestamps = self._timestamps()
+        if timestamps is not None:
+            return len(timestamps)
         if self.plugin == "opencv":
             return int(self.reader.get(cv2.CAP_PROP_FRAME_COUNT))
         if self.plugin == "pyav" and "av" in sys.modules:
@@ -1738,6 +2033,9 @@ class MediaVideo(VideoBackend):
             A tuple of `(reader, img)`: the capture to keep reading with, and the frame
             in BGR order, or None if it could not be read.
         """
+        timestamps = self._timestamps()
+        if timestamps is not None:
+            return self._opencv_read_by_timestamp(reader, frame_idx, timestamps)
         if reader.get(cv2.CAP_PROP_POS_FRAMES) == frame_idx:
             success, img = reader.read()
             return reader, (img if success else None)
@@ -1752,6 +2050,86 @@ class MediaVideo(VideoBackend):
             reader.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             success, img = reader.read()
         return reader, (img if success else None)
+
+    def _opencv_read_by_timestamp(
+        self,
+        reader: cv2.VideoCapture,
+        frame_idx: int,
+        timestamps: _FrameTimestamps,
+    ) -> tuple[cv2.VideoCapture, np.ndarray | None]:
+        """Read one frame with OpenCV, finding it by its timestamp.
+
+        OpenCV numbers frames by their time and its frame rate when it seeks, so in
+        a video whose frames are not evenly spaced it lands on another frame than
+        the one asked for. Here the frame OpenCV landed on is identified from the
+        time it reports (`CAP_PROP_POS_MSEC`), and reading continues from there.
+
+        Args:
+            reader: The OpenCV capture to read with.
+            frame_idx: Index of frame to read.
+            timestamps: Timestamps of every frame of the video.
+
+        Returns:
+            A tuple of `(reader, img)`, as `_opencv_read` returns.
+        """
+        if not 0 <= frame_idx < len(timestamps):
+            return reader, None
+
+        def _position_after_read() -> int | None:
+            return timestamps.index_of_msec(reader.get(cv2.CAP_PROP_POS_MSEC))
+
+        def _next_index() -> int | None:
+            if reader.get(cv2.CAP_PROP_POS_FRAMES) == 0:
+                return 0
+            last = _position_after_read()
+            return None if last is None else last + 1
+
+        def _read_forward(position: int) -> np.ndarray | None:
+            # A failed grab makes the read fail too.
+            for _ in range(frame_idx - position):
+                reader.grab()
+            success, img = reader.read()
+            return img if success and _position_after_read() == frame_idx else None
+
+        # Frames just ahead of the current position are read without seeking.
+        position = _next_index()
+        if position is not None and 0 <= frame_idx - position <= 16:
+            img = _read_forward(position)
+            if img is not None:
+                return reader, img
+
+        # Seek to (or before) the frame's time, find where OpenCV landed, and read
+        # on from there. Seek earlier if it landed after the frame.
+        margin_ms = 0.0
+        for _ in range(8):
+            seek_ms = max(0.0, float(timestamps.msec[frame_idx]) - margin_ms)
+            reader.set(cv2.CAP_PROP_POS_MSEC, seek_ms)
+            if reader.grab():
+                landed = _position_after_read()
+                if landed is not None and landed <= frame_idx:
+                    img = _read_forward(landed + 1) if landed < frame_idx else None
+                    if landed == frame_idx:
+                        success, img = reader.retrieve()
+                        img = img if success else None
+                    if img is not None:
+                        return reader, img
+            else:
+                # OpenCV cannot read again after some seeks (a one-frame video):
+                # continue with a new capture.
+                reader.release()
+                reader = cv2.VideoCapture(self.filename)
+                if self.keep_open:
+                    self._open_reader = reader
+            if seek_ms == 0.0:
+                break
+            margin_ms = margin_ms * 2 + 1000.0
+
+        # Last resort: read every frame from the start.
+        reader.release()
+        reader = cv2.VideoCapture(self.filename)
+        if self.keep_open:
+            self._open_reader = reader
+        return reader, _read_forward(0)
 
     def _opencv_get_reader(self) -> tuple[cv2.VideoCapture, bool]:
         """Return `(reader, should_release)` for an OpenCV read."""

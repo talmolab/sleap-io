@@ -348,8 +348,11 @@ class NVDECVideoReader:
 
     Frames are decoded in order. A read behind the decoder, or more than a few
     hundred frames ahead of it, seeks to the keyframe before the frame. Seeking
-    finds frame indices from timestamps, so videos without evenly spaced
-    timestamps or without a container index are decoded from the start instead.
+    finds frame indices from timestamps: for videos whose frames may not be evenly
+    spaced in time (variable frame rate) and MKV, from the timestamp of every
+    frame, read once from the file (see `sleap_io.io.video_reading`). Videos with
+    no timestamps to seek by, or without a container index, are decoded from the
+    start instead.
 
     Args:
         filename: Path to a local video file.
@@ -392,6 +395,13 @@ class NVDECVideoReader:
             self._pts_timing,
         ) = _inspect_stream_properties(self.filename, grayscale)
         self.channels: int = 1 if self.grayscale else 3
+        # Timestamps of every frame, for videos whose frames may not be evenly
+        # spaced in time (and MKV, whose header has no frame count).
+        from sleap_io.io.video_reading import _frame_timestamps
+
+        self._timestamps = _frame_timestamps(self.filename)
+        if self._timestamps is not None:
+            self._num_frames_hint = len(self._timestamps)
         # The container stores a frame count (it is not an estimate).
         self._num_frames_exact: bool = self._num_frames_hint is not None
 
@@ -409,9 +419,12 @@ class NVDECVideoReader:
         self._eof: bool = False
         self._gpu_stage: Any = None
         self._pinned_stage: Any = None
-        # Seeking finds frame indices from timestamps; it is turned off when the
-        # stream has none or they turn out not to be evenly spaced.
-        self._seek_supported: bool = self._pts_timing is not None
+        # Seeking finds frame indices from timestamps: from the list of every
+        # frame's timestamp if read, else from the first one and the frame rate.
+        # It is turned off when neither applies.
+        self._seek_supported: bool = (
+            self._timestamps is not None or self._pts_timing is not None
+        )
         self._seek_forward: bool = True
         self._position_from_seek: bool = False
         self._skip_pts_check: bool = False
@@ -621,10 +634,41 @@ class NVDECVideoReader:
                 keep(frames)
         return len(self._pending_frames) > 0
 
-    def _pts_position(self, pts: int) -> float:  # pragma: no cover - needs GPU
-        """Return the frame index that the timestamp `pts` stands for."""
+    def _pts_position(self, pts: int) -> float | None:  # pragma: no cover - needs GPU
+        """Return the frame index that the timestamp `pts` stands for, if any.
+
+        With the timestamp of every frame, this is the index of the frame that has
+        `pts`, or None if no frame has it. Otherwise it is computed from the first
+        timestamp and the frame rate, and may not be a whole number.
+        """
+        if self._timestamps is not None:
+            index = self._timestamps.index_of_pts(pts)
+            return None if index is None else float(index)
         first_pts, frames_per_pts = self._pts_timing
         return (pts - first_pts) * frames_per_pts
+
+    def _is_position(
+        self, pts: int, index: int
+    ) -> bool:  # pragma: no cover - needs GPU
+        """Whether the frame with timestamp `pts` is the frame at `index`."""
+        position = self._pts_position(pts)
+        return position is not None and abs(position - index) <= 0.25
+
+    def _demuxer_seek_target(
+        self, demuxer: Any, index: int
+    ) -> int:  # pragma: no cover - needs GPU
+        """Return the argument for `demuxer.Seek` to land at or before `index`.
+
+        The demuxer seeks to a frame number at its average frame rate. With the
+        timestamp of every frame, that is the number of the frame's time, rounded
+        down, so frames that are not evenly spaced in time are found too.
+        """
+        if self._timestamps is None:
+            return int(index)
+        fps = float(demuxer.FrameRate())
+        if not fps > 0:
+            raise RuntimeError("The demuxer reports no frame rate.")
+        return max(0, int(self._timestamps.seconds(index) * fps))
 
     def _decode_next_nvdec_raw(self):  # pragma: no cover - needs GPU
         """Return the next decoded frame, or None at EOF.
@@ -636,9 +680,10 @@ class NVDECVideoReader:
             return None
         pts, frame = self._pending_frames.popleft()
         if self._seek_supported and not self._skip_pts_check:
-            if round(self._pts_position(pts)) != self._next_idx:
+            if not self._is_position(pts, self._next_idx):
                 # Timestamps are not evenly spaced (variable frame rate, or none
-                # in this container), so frame indices cannot be found from them.
+                # in this container), or do not match the decoded frames, so frame
+                # indices cannot be found from them.
                 self._seek_supported = False
                 if self._position_from_seek:
                     # The position came from a seek and can no longer be trusted:
@@ -674,11 +719,15 @@ class NVDECVideoReader:
             return False
         try:
             index = self._seek_once(target)
-            if index > target:
+            step = 32
+            while index > target and step <= 1024:
                 # The demuxer picks the keyframe by where frames are stored, so
                 # a frame shown just before a keyframe but stored after it (open
-                # GOP) lands on that keyframe. Start from an earlier one.
-                index = self._seek_once(max(0, target - 32))
+                # GOP) lands on that keyframe; and with frames that are not evenly
+                # spaced, its frame number can be after the frame. Start from an
+                # earlier one.
+                index = self._seek_once(max(0, target - step))
+                step *= 2
             if not 0 <= index <= target:
                 raise RuntimeError("The seek landed after the requested frame.")
         except Exception:
@@ -698,7 +747,7 @@ class NVDECVideoReader:
         # A new demuxer, because one that has reached the end of the file yields
         # no more packets after a seek.
         demuxer = _nvc.CreateDemuxer(self.filename)
-        pkt = demuxer.Seek(int(target))
+        pkt = demuxer.Seek(self._demuxer_seek_target(demuxer, target))
         self._decoder = self._create_decoder(demuxer)
         self._demuxer = demuxer
         self._pkt_iter = iter(demuxer)
@@ -714,11 +763,15 @@ class NVDECVideoReader:
             raise RuntimeError("Too few frames after the seek to locate it.")
         positions = [self._pts_position(pts) for pts, _ in self._pending_frames]
         following = positions[1:4]
+        if any(position is None for position in following):
+            raise RuntimeError("A frame after the seek has an unknown timestamp.")
         index = round(following[0]) - 1
         for k, position in enumerate(following):
             if abs(position - (index + 1 + k)) > 0.25:
                 raise RuntimeError("Timestamps after the seek are not regular.")
-        if not (index - 16 <= round(positions[0]) <= index):
+        if positions[0] is not None and not (
+            index - 16 <= round(positions[0]) <= index
+        ):
             raise RuntimeError("The seek did not land on a known frame.")
         return index
 

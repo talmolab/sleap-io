@@ -12,6 +12,7 @@ import pytest
 import sleap_io as sio
 from sleap_io.io.nvdec import NVDECVideoReader, is_nvdec_available, probe_nvdec
 from sleap_io.io.video_reading import MediaVideo
+from tests.fixtures.videos import VFR_VIDEO_FRAMES, vfr_marker
 
 
 def _make_synthetic_mp4(
@@ -836,3 +837,21 @@ def test_pyav_random_access_avi_with_b_frames(tmp_path):
         np.testing.assert_array_equal(backend.read_batch_into(inds, buf), ref[inds])
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("color", [False, True])
+def test_nvdec_reader_vfr(vfr_video_path, color):
+    """NVDECVideoReader finds frames of a variable frame rate video exactly.
+
+    With a GPU this checks seeking by the timestamp of every frame: after the
+    dropped frame, the frames are evenly spaced again but one frame later than a
+    constant frame rate puts them, which a check of the timestamps right after a
+    seek does not notice.
+    """
+    n = VFR_VIDEO_FRAMES
+    with NVDECVideoReader(vfr_video_path, grayscale=not color) as reader:
+        assert reader.num_frames == n
+        for inds in ([n - 1, 60, 30], [5, 4], [21, 20, 19], [70, 71, 45, 44], [0]):
+            assert [vfr_marker(f) for f in reader.read_batch(inds)] == inds
+        frames = reader.read_batch(list(range(n)))
+        assert [vfr_marker(f) for f in frames] == list(range(n))
