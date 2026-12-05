@@ -52,6 +52,21 @@ _FULL_RANGE_PIX_FMTS = frozenset(
     }
 )
 
+# Integer arithmetic of FFmpeg swscale's yuv420p -> rgb24 conversion with the
+# BT.601 matrix, as sleap-io's PyAV backend runs it on x86 (frames of even height).
+# Each term is floored on its own, `(value * 8 * coefficient) >> 16`, then the terms
+# are summed and clipped to [0, 255]; chroma is repeated over each 2x2 block.
+# Keys are the luminance range. Values are the luminance offset and the coefficients
+# of Y, V in R, U in G, V in G and U in B.
+_BT601_COEFFS = {
+    "mpeg": (16, 9539, 13075, -3209, -6660, 16525),
+    "jpeg": (0, 8192, 11485, -2820, -5851, 14516),
+}
+
+# A read this many frames ahead of the decoder seeks instead of decoding every
+# frame in between (longer than the usual 250-frame keyframe interval).
+_SEEK_MIN_GAP = 256
+
 _GPU_LUT_CACHE: dict[int, Any] = {}
 
 
@@ -64,7 +79,7 @@ def _import_torch():  # pragma: no cover - only called when PyNvVideoCodec exist
     return torch
 
 
-def _get_gpu_lut_u8(gpu_id: int):  # pragma: no cover - needs CUDA + PyNvVideoCodec
+def _get_gpu_lut_u8(gpu_id: int):  # pragma: no cover - needs GPU
     """Return the cached CUDA uint8 MPEG->full LUT tensor on `cuda:{gpu_id}`."""
     torch = _import_torch()
     if torch is None:
@@ -84,7 +99,7 @@ def is_nvdec_available(gpu_id: int = 0) -> bool:
     """Return True if `PyNvVideoCodec` and a CUDA device are available."""
     if _nvc is None:
         return False
-    torch = _import_torch()  # pragma: no cover - needs CUDA + PyNvVideoCodec
+    torch = _import_torch()  # pragma: no cover - needs GPU
     if torch is None:  # pragma: no cover
         return False
     try:  # pragma: no cover
@@ -133,7 +148,7 @@ def probe_nvdec(
     return _probe_nvdec_cuda(path_str, gpu_id)  # pragma: no cover - needs GPU
 
 
-def _probe_nvdec_cuda(  # pragma: no cover - needs CUDA + PyNvVideoCodec
+def _probe_nvdec_cuda(  # pragma: no cover - needs GPU
     path_str: str,
     gpu_id: int,
 ) -> tuple[bool, str, dict[str, Any]]:
@@ -224,6 +239,7 @@ def _probe_nvdec_cuda(  # pragma: no cover - needs CUDA + PyNvVideoCodec
                 frames = dec.Decode(pkt)
                 if frames:
                     frame_dtype = torch.from_dlpack(frames[0]).dtype
+                    info["pixel_format"] = str(frames[0].format)
                     del frames
                     break
             if frame_dtype is None and hasattr(_nvc, "PacketData"):
@@ -231,6 +247,7 @@ def _probe_nvdec_cuda(  # pragma: no cover - needs CUDA + PyNvVideoCodec
                     flushed = dec.Decode(_nvc.PacketData())
                     if flushed:
                         frame_dtype = torch.from_dlpack(flushed[0]).dtype
+                        info["pixel_format"] = str(flushed[0].format)
                         del flushed
                 except Exception:
                     pass
@@ -263,8 +280,13 @@ def _probe_nvdec_cuda(  # pragma: no cover - needs CUDA + PyNvVideoCodec
 def _inspect_stream_properties(
     filename: str,
     grayscale: bool | None,
-) -> tuple[int, int, bool, str, int | None]:
-    """Inspect frame dimensions, grayscale flag, color range, and frame count hint."""
+) -> tuple[int, int, bool, str, int | None, tuple[int, float] | None]:
+    """Inspect frame size, grayscale flag, color range, frame count and timing.
+
+    The last item is `(first_pts, frames_per_pts)`, with which a frame's index is
+    `(pts - first_pts) * frames_per_pts` for a constant frame rate, or None if the
+    stream has no timestamps or frame rate.
+    """
     if _av is not None:
         with _av.open(filename) as container:
             stream = container.streams.video[0]
@@ -274,6 +296,10 @@ def _inspect_stream_properties(
                 int(stream.frames) if stream.frames and stream.frames > 0 else None
             )
             first = next(container.decode(stream))
+            rate = stream.average_rate or stream.guessed_rate
+            timing = None
+            if first.pts is not None and rate and stream.time_base:
+                timing = (int(first.pts), float(stream.time_base * rate))
             fmt_name = first.format.name
             # Same rule as the PyAV backend: the pixel format decides the range and
             # the stream's color tags are ignored, so that both paths agree.
@@ -286,7 +312,7 @@ def _inspect_stream_properties(
                     detected_gray = bool(np.array_equal(rgb[..., 0], rgb[..., -1]))
             else:
                 detected_gray = bool(grayscale)
-            return height, width, detected_gray, color_range, n_frames
+            return height, width, detected_gray, color_range, n_frames, timing
 
     # Fallback when av is not installed (uses MediaVideo with available plugin).
     from sleap_io.io.video_reading import MediaVideo  # pragma: no cover
@@ -298,7 +324,7 @@ def _inspect_stream_properties(
     detected_gray = (  # pragma: no cover
         (c == 1) if grayscale is None else bool(grayscale)
     )
-    return int(h), int(w), detected_gray, "mpeg", int(t)  # pragma: no cover
+    return int(h), int(w), detected_gray, "mpeg", int(t), None  # pragma: no cover
 
 
 class NVDECVideoReader:
@@ -311,22 +337,19 @@ class NVDECVideoReader:
     ``MediaVideo(..., plugin="pyav")`` using the zero-allocation
     ``read_batch_into`` path.
 
-    Grayscale videos decode via ``OutputColorType.NATIVE`` (NV12 Y-plane) with
-    an exact 13-bit FFmpeg MPEG-to-full GPU LUT (0 LSB diff vs CPU PyAV for
-    codecs with bit-exact decoding such as H.264 and HEVC).
-    Color videos decode via ``OutputColorType.RGBP`` (preserving full/limited
-    range automatically).
+    Frames decode via ``OutputColorType.NATIVE`` (NV12). Grayscale reads take
+    the Y plane with an exact 13-bit FFmpeg MPEG-to-full GPU LUT. Color reads
+    convert NV12 to RGB on the GPU with the same BT.601 integer arithmetic as
+    the PyAV backend (FFmpeg swscale on x86). Both are bit-identical to CPU PyAV
+    for codecs with bit-exact decoding such as H.264, HEVC and VP9.
 
-    Only 8-bit streams are decoded with NVDEC; 10/12-bit streams fall back to
-    PyAV.
+    Only 8-bit streams are decoded with NVDEC, and color only for 4:2:0 video
+    with even frame dimensions; other streams fall back to PyAV.
 
-    Note:
-        Color frames are converted to RGB by NVDEC, not by sleap-io, so they are
-        not bit-identical to the CPU backends. For standard-definition videos
-        (measured up to 720x576) the difference is rounding (up to 2 levels).
-        For HD videos (measured from 1280x720) NVDEC converts with the BT.709
-        matrix, while sleap-io's CPU backends always use BT.601, so saturated
-        colors differ by up to ~40 levels. Grayscale reads are not affected.
+    Frames are decoded in order. A read behind the decoder, or more than a few
+    hundred frames ahead of it, seeks to the keyframe before the frame. Seeking
+    finds frame indices from timestamps, so videos without evenly spaced
+    timestamps or without a container index are decoded from the start instead.
 
     Args:
         filename: Path to a local video file.
@@ -366,8 +389,11 @@ class NVDECVideoReader:
             self.grayscale,
             self.color_range,
             self._num_frames_hint,
+            self._pts_timing,
         ) = _inspect_stream_properties(self.filename, grayscale)
         self.channels: int = 1 if self.grayscale else 3
+        # The container stores a frame count (it is not an estimate).
+        self._num_frames_exact: bool = self._num_frames_hint is not None
 
         self.using_nvdec: bool = False
         self.fallback_reason: str | None = None
@@ -383,6 +409,12 @@ class NVDECVideoReader:
         self._eof: bool = False
         self._gpu_stage: Any = None
         self._pinned_stage: Any = None
+        # Seeking finds frame indices from timestamps; it is turned off when the
+        # stream has none or they turn out not to be evenly spaced.
+        self._seek_supported: bool = self._pts_timing is not None
+        self._seek_forward: bool = True
+        self._position_from_seek: bool = False
+        self._skip_pts_check: bool = False
 
         # CPU fallback backend (MediaVideo with plugin="pyav" when av available)
         self._fallback_backend: Any = None
@@ -390,10 +422,24 @@ class NVDECVideoReader:
 
         if use_nvdec is False:
             self.fallback_reason = "NVDEC disabled by caller"
+        elif not self.grayscale and (self.height % 2 or self.width % 2):
+            # The CPU backends convert such frames to RGB with interpolated chroma,
+            # which the GPU conversion does not reproduce.
+            self.fallback_reason = "NVDEC color decoding needs even frame dimensions"
         else:
             ok, reason, info = probe_nvdec(self.filename, gpu_id=self.gpu_id)
             self.probe_info = info
-            if ok:  # pragma: no cover - needs CUDA + PyNvVideoCodec
+            if (  # pragma: no cover - needs GPU
+                ok
+                and not self.grayscale
+                and not info.get("pixel_format", "").endswith("NV12")
+            ):
+                ok = False
+                reason = (
+                    "NVDEC color decoding needs 4:2:0 video "
+                    f"(decoded {info.get('pixel_format')})"
+                )
+            if ok:  # pragma: no cover - needs GPU
                 try:
                     self._open_nvdec()
                     self.using_nvdec = True
@@ -415,7 +461,7 @@ class NVDECVideoReader:
     @property
     def backend_name(self) -> str:
         """Active decode backend name: ``'nvdec'`` or ``'pyav'`` (fallback)."""
-        if self.using_nvdec:  # pragma: no cover - needs CUDA + PyNvVideoCodec
+        if self.using_nvdec:  # pragma: no cover - needs GPU
             return "nvdec"
         return str(self._fallback_backend.plugin)
 
@@ -458,29 +504,12 @@ class NVDECVideoReader:
         """Exit context manager and release decoder resources."""
         self.close()
 
-    def _open_nvdec(self) -> None:  # pragma: no cover - needs CUDA + PyNvVideoCodec
+    def _open_nvdec(self) -> None:  # pragma: no cover - needs GPU
         """Initialize main-thread synchronous CreateDemuxer + CreateDecoder."""
         torch = _import_torch()
         with torch.cuda.device(self.gpu_id):
-            stream_ptr = (
-                int(self._explicit_cuda_stream)
-                if self._explicit_cuda_stream is not None
-                else int(torch.cuda.current_stream(self.gpu_id).cuda_stream)
-            )
             dmx = _nvc.CreateDemuxer(self.filename)
-            out_color = (
-                _nvc.OutputColorType.NATIVE
-                if self.grayscale
-                else _nvc.OutputColorType.RGBP
-            )
-            dec = _nvc.CreateDecoder(
-                gpuid=self.gpu_id,
-                codec=dmx.GetNvCodecId(),
-                cudacontext=0,
-                cudastream=stream_ptr,
-                usedevicememory=True,
-                outputColorType=out_color,
-            )
+            dec = self._create_decoder(dmx)
             self._demuxer = dmx
             self._decoder = dec
             self._pkt_iter = iter(dmx)
@@ -488,6 +517,29 @@ class NVDECVideoReader:
             self._next_idx = 0
             self._flushed = False
             self._eof = False
+            self._position_from_seek = False
+            self._skip_pts_check = False
+
+    def _create_decoder(self, demuxer: Any) -> Any:  # pragma: no cover - needs GPU
+        """Create a decoder for `demuxer` (call with the CUDA device selected).
+
+        Frames are decoded in their native format (NV12): the reader takes the
+        luminance plane for grayscale and converts to RGB itself for color.
+        """
+        torch = _import_torch()
+        stream_ptr = (
+            int(self._explicit_cuda_stream)
+            if self._explicit_cuda_stream is not None
+            else int(torch.cuda.current_stream(self.gpu_id).cuda_stream)
+        )
+        return _nvc.CreateDecoder(
+            gpuid=self.gpu_id,
+            codec=demuxer.GetNvCodecId(),
+            cudacontext=0,
+            cudastream=stream_ptr,
+            usedevicememory=True,
+            outputColorType=_nvc.OutputColorType.NATIVE,
+        )
 
     def _close_nvdec(self) -> None:
         """Release NVDEC demuxer and decoder handles."""
@@ -495,7 +547,6 @@ class NVDECVideoReader:
         self._pkt_iter = None
         self._decoder = None
         self._demuxer = None
-        self._gpu_stage = None
 
     def _open_fallback(self) -> None:
         """Open CPU PyAV MediaVideo fallback backend."""
@@ -510,7 +561,7 @@ class NVDECVideoReader:
     def reset(self) -> None:
         """Reset sequential read position back to frame 0."""
         self._closed = False
-        if self.using_nvdec:  # pragma: no cover - needs CUDA + PyNvVideoCodec
+        if self.using_nvdec:  # pragma: no cover - needs GPU
             self._close_nvdec()
             self._open_nvdec()
         else:
@@ -525,13 +576,31 @@ class NVDECVideoReader:
         self._close_nvdec()
         if self._fallback_backend is not None:  # pragma: no branch - CPU-only CI
             self._fallback_backend.close()
+        self._gpu_stage = None
         self._pinned_stage = None
 
-    def _decode_next_nvdec_raw(self):  # pragma: no cover - needs CUDA + PyNvVideoCodec
-        """Return the next raw decoded PyNvVideoCodec frame, or None at EOF."""
-        while not self._pending_frames:
+    def _fill_pending(self, count: int = 1) -> bool:  # pragma: no cover - needs GPU
+        """Decode packets until `count` frames are pending.
+
+        The decoder reuses the memory of the frames it returned once it decodes
+        the next packet. With `count=1`, a packet is only decoded when no frame
+        is pending, so pending frames stay valid. With a larger `count` (looking
+        ahead after a seek), every frame is copied to memory of its own.
+
+        Returns:
+            True if at least one frame is pending, False at the end of the video.
+        """
+        torch = _import_torch()
+        clone = count > 1
+
+        def keep(frames) -> None:
+            for frame in frames:
+                data = torch.from_dlpack(frame).clone() if clone else frame
+                self._pending_frames.append((frame.getPTS(), data))
+
+        while len(self._pending_frames) < count:
             if self._eof:
-                return None
+                break
             try:
                 pkt = next(self._pkt_iter)
             except StopIteration:
@@ -541,20 +610,119 @@ class NVDECVideoReader:
                         try:
                             flushed = self._decoder.Decode(_nvc.PacketData())
                             if flushed:
-                                self._pending_frames.extend(flushed)
+                                keep(flushed)
                                 continue
                         except Exception:
                             pass
                 self._eof = True
-                return None
+                break
             frames = self._decoder.Decode(pkt)
             if frames:
-                self._pending_frames.extend(frames)
-        frame = self._pending_frames.popleft()
+                keep(frames)
+        return len(self._pending_frames) > 0
+
+    def _pts_position(self, pts: int) -> float:  # pragma: no cover - needs GPU
+        """Return the frame index that the timestamp `pts` stands for."""
+        first_pts, frames_per_pts = self._pts_timing
+        return (pts - first_pts) * frames_per_pts
+
+    def _decode_next_nvdec_raw(self):  # pragma: no cover - needs GPU
+        """Return the next decoded frame, or None at EOF.
+
+        The frame is a PyNvVideoCodec frame, or a CUDA tensor holding a copy of
+        one (after a seek); `_copy_nvdec_frame_into` takes both.
+        """
+        if not self._fill_pending():
+            return None
+        pts, frame = self._pending_frames.popleft()
+        if self._seek_supported and not self._skip_pts_check:
+            if round(self._pts_position(pts)) != self._next_idx:
+                # Timestamps are not evenly spaced (variable frame rate, or none
+                # in this container), so frame indices cannot be found from them.
+                self._seek_supported = False
+                if self._position_from_seek:
+                    # The position came from a seek and can no longer be trusted:
+                    # count frames from the start of the video instead.
+                    return self._decode_from_start(self._next_idx)
+        self._skip_pts_check = False
         self._next_idx += 1
         return frame
 
-    def _copy_nvdec_frame_into(  # pragma: no cover - needs CUDA + PyNvVideoCodec
+    def _decode_from_start(self, index: int):  # pragma: no cover - needs GPU
+        """Restart decoding and return the frame at `index`, or None at EOF."""
+        self.reset()
+        while True:
+            cur_idx = self._next_idx
+            frame = self._decode_next_nvdec_raw()
+            if frame is None or cur_idx == index:
+                return frame
+
+    def _seek_nvdec(self, target: int) -> bool:  # pragma: no cover - needs GPU
+        """Jump to the keyframe at or before frame `target`.
+
+        The index of the first frame after the seek is found from the timestamps
+        of the frames that follow it. Its own timestamp is not used: when frames
+        that are shown before a keyframe but stored after it are dropped (open
+        GOP), the decoder reports one of their timestamps for the keyframe.
+
+        Returns:
+            True if the next decoded frame is now at or before `target`, with
+            `_next_idx` set to its index. False if seeking is not available for
+            this video; a seek that fails also restarts decoding from frame 0.
+        """
+        if not self._seek_supported:
+            return False
+        try:
+            index = self._seek_once(target)
+            if index > target:
+                # The demuxer picks the keyframe by where frames are stored, so
+                # a frame shown just before a keyframe but stored after it (open
+                # GOP) lands on that keyframe. Start from an earlier one.
+                index = self._seek_once(max(0, target - 32))
+            if not 0 <= index <= target:
+                raise RuntimeError("The seek landed after the requested frame.")
+        except Exception:
+            # No index in this container, or timestamps that do not map to frame
+            # indices: decode from the start instead, from now on.
+            self._seek_supported = False
+            self.reset()
+            return False
+        self._next_idx = index
+        self._position_from_seek = True
+        self._skip_pts_check = True
+        return True
+
+    def _seek_once(self, target: int) -> int:  # pragma: no cover - needs GPU
+        """Seek the demuxer to `target` and return the index of the next frame."""
+        torch = _import_torch()
+        # A new demuxer, because one that has reached the end of the file yields
+        # no more packets after a seek.
+        demuxer = _nvc.CreateDemuxer(self.filename)
+        pkt = demuxer.Seek(int(target))
+        self._decoder = self._create_decoder(demuxer)
+        self._demuxer = demuxer
+        self._pkt_iter = iter(demuxer)
+        self._pending_frames.clear()
+        self._flushed = False
+        self._eof = False
+        for frame in self._decoder.Decode(pkt) or ():
+            self._pending_frames.append(
+                (frame.getPTS(), torch.from_dlpack(frame).clone())
+            )
+        self._fill_pending(4)
+        if len(self._pending_frames) < 2:
+            raise RuntimeError("Too few frames after the seek to locate it.")
+        positions = [self._pts_position(pts) for pts, _ in self._pending_frames]
+        following = positions[1:4]
+        index = round(following[0]) - 1
+        for k, position in enumerate(following):
+            if abs(position - (index + 1 + k)) > 0.25:
+                raise RuntimeError("Timestamps after the seek are not regular.")
+        if not (index - 16 <= round(positions[0]) <= index):
+            raise RuntimeError("The seek did not land on a known frame.")
+        return index
+
+    def _copy_nvdec_frame_into(  # pragma: no cover - needs GPU
         self,
         raw_frame: Any,
         dst: Any,
@@ -563,7 +731,7 @@ class NVDECVideoReader:
     ) -> None:
         """Copy one NVDEC decoded frame into `dst` on GPU (zero host copy)."""
         torch = _import_torch()
-        t = torch.from_dlpack(raw_frame)
+        t = raw_frame if torch.is_tensor(raw_frame) else torch.from_dlpack(raw_frame)
         H, W = self.height, self.width
         if self.grayscale:
             y = t[:H, :W]
@@ -575,11 +743,26 @@ class NVDECVideoReader:
             else:
                 dst[:, :, 0].copy_(y)
         else:
-            rgbp = t.view(3, H, W)
+            # NV12 -> RGB with the arithmetic of the CPU backends (see
+            # `_BT601_COEFFS`), so that color frames are the same on GPU and CPU.
+            y_offset, cy, crv, cgu, cgv, cbu = _BT601_COEFFS[self.color_range]
+            y = ((t[:H, :W].to(torch.int32) - y_offset) * (8 * cy)) >> 16
+            uv = t[H : H + H // 2, :W].reshape(H // 2, W // 2, 2).to(torch.int32)
+            u = uv[..., 0] - 128
+            v = uv[..., 1] - 128
+            chroma = torch.stack(
+                (
+                    (v * (8 * crv)) >> 16,
+                    ((u * (8 * cgu)) >> 16) + ((v * (8 * cgv)) >> 16),
+                    (u * (8 * cbu)) >> 16,
+                )
+            )
+            chroma = chroma.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+            rgb = (y.unsqueeze(0) + chroma).clamp_(0, 255).to(torch.uint8)
             if layout == "NCHW":
-                dst.copy_(rgbp)
+                dst.copy_(rgb)
             else:
-                dst.copy_(rgbp.permute(1, 2, 0))
+                dst.copy_(rgb.permute(1, 2, 0))
         del t
 
     def read_next_batch_gpu(  # pragma: no cover - needs PyTorch
@@ -742,7 +925,7 @@ class NVDECVideoReader:
             return self._fallback_backend.read_batch_into(inds, out)
         return self._read_batch_into_nvdec(inds, out)  # pragma: no cover - needs GPU
 
-    def _read_batch_into_nvdec(  # pragma: no cover - needs CUDA + PyNvVideoCodec
+    def _read_batch_into_nvdec(  # pragma: no cover - needs GPU
         self,
         inds: list[int],
         out: np.ndarray,
@@ -758,13 +941,14 @@ class NVDECVideoReader:
             raise IndexError(f"Negative frame index out of range in {inds}.")
 
         unique_sorted = sorted(set(inds))
-        if unique_sorted[0] < self._next_idx:
-            self.reset()
+        if self._num_frames_exact and unique_sorted[-1] >= self._num_frames_hint:
+            raise IndexError(
+                f"Frame index {unique_sorted[-1]} out of range "
+                f"(the video has {self._num_frames_hint} frames)."
+            )
 
         H, W, C = self.height, self.width, self.channels
         n_unique = len(unique_sorted)
-        target_set = set(unique_sorted)
-        max_target = unique_sorted[-1]
 
         with torch.cuda.device(self.gpu_id):
             if (
@@ -779,22 +963,34 @@ class NVDECVideoReader:
                 )
 
             slot_map: dict[int, int] = {}
-            next_slot = 0
-            while self._next_idx <= max_target:
-                cur_idx = self._next_idx
-                raw = self._decode_next_nvdec_raw()
-                if raw is None:
-                    raise IndexError(
-                        f"Frame index {max_target} out of range "
-                        f"(decoded {cur_idx} frames)."
-                    )
-                if cur_idx in target_set:
-                    self._copy_nvdec_frame_into(
-                        raw, self._gpu_stage[next_slot], layout="NHWC"
-                    )
-                    slot_map[cur_idx] = next_slot
-                    next_slot += 1
-                del raw
+            for slot, target in enumerate(unique_sorted):
+                # Frames are decoded in order. A frame behind the decoder, or far
+                # ahead of it, is reached from the keyframe before it.
+                before = self._next_idx
+                gap = target - before
+                if gap < 0 or (gap > _SEEK_MIN_GAP and self._seek_forward):
+                    if self._seek_nvdec(target):
+                        if gap > 0 and self._next_idx <= before:
+                            # No keyframe in between: seeking ahead only costs.
+                            self._seek_forward = False
+                    elif target < self._next_idx:
+                        self.reset()
+                while True:
+                    cur_idx = self._next_idx
+                    raw = self._decode_next_nvdec_raw()
+                    if raw is None:
+                        raise IndexError(
+                            f"Frame index {target} out of range "
+                            f"(decoded {cur_idx} frames)."
+                        )
+                    if cur_idx == target:
+                        self._copy_nvdec_frame_into(
+                            raw, self._gpu_stage[slot], layout="NHWC"
+                        )
+                        slot_map[target] = slot
+                        del raw
+                        break
+                    del raw
 
             # Bulk D2H copy
             if inds == unique_sorted:

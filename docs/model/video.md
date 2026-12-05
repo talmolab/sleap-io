@@ -195,7 +195,7 @@ with sio.NVDECVideoReader("video.mp4") as reader:
 
 Before decoding, the reader checks that the GPU can decode the video. When it cannot (no GPU, an unsupported codec or pixel format, 10-bit video), it reads with PyAV on the CPU instead and `fallback_reason` says why; pass `strict=True` to raise an error instead. `sio.probe_nvdec(path)` runs the same check on its own.
 
-Grayscale frames are identical to the ones PyAV reads for H.264 and HEVC. Color frames are converted to RGB by the GPU and are not: they differ by a level or two for standard-definition video, and by up to about 40 levels in saturated colors for HD video (1280x720 and larger), where the GPU uses the BT.709 matrix and sleap-io's CPU backends use BT.601. Reading an earlier frame than the last one restarts decoding from the start of the video.
+Frames are identical to the ones PyAV reads, in grayscale and in color, for codecs that every decoder decodes to the same pixels (H.264, HEVC, VP9). Color video is decoded on the GPU when it is 4:2:0 with an even width and height, which nearly all video is; otherwise it is read with PyAV. Frames are decoded in order: reading a frame before the last one read, or far ahead of it, seeks to the keyframe before it. Videos whose container has no index or no evenly spaced timestamps (some AVI files, variable frame rate) are decoded from the start instead.
 
 ## Embedded videos
 

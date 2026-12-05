@@ -22,6 +22,7 @@ def _make_synthetic_mp4(
     color: bool = False,
     pix_fmt: str = "yuv420p",
     codec: str = "libx264",
+    options: dict | None = None,
 ) -> Path:
     """Create a deterministic clip using PyAV (H.264 unless `codec` is given).
 
@@ -33,7 +34,9 @@ def _make_synthetic_mp4(
         stream.width = w
         stream.height = h
         stream.pix_fmt = pix_fmt
-        if codec == "libx264":
+        if options is not None:
+            stream.options = options
+        elif codec == "libx264":
             stream.options = {"crf": "18", "preset": "ultrafast"}
         for i in range(n_frames):
             x0 = (i * 3) % (w - 16)
@@ -611,3 +614,225 @@ def test_nvdec_reader_high_bit_depth_falls_back(tmp_path):
             )
         finally:
             ref_v.close()
+
+
+@pytest.mark.parametrize("method", ["get_frames", "read_batch_into"])
+@pytest.mark.parametrize("keep_open", [True, False])
+def test_pyav_first_grayscale_read_matches_later_reads(tmp_path, method, keep_open):
+    """With grayscale=None, pyav reads the first frame like every later read."""
+    pytest.importorskip("av")
+    # 10-bit video: its red channel after RGB conversion differs from its luminance.
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_first.mp4",
+        n_frames=6,
+        h=160,
+        w=160,
+        pix_fmt="yuv420p10le",
+        codec="libx265",
+    )
+    inds = [0, 1, 2]
+
+    known = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=True)
+    try:
+        ref = known.get_frames(inds)
+    finally:
+        known.close()
+
+    backend = MediaVideo(
+        clip.as_posix(), plugin="pyav", grayscale=None, keep_open=keep_open
+    )
+    try:
+        if method == "get_frames":
+            first_read = backend.get_frames(inds)
+        else:
+            buf = np.empty((3, 160, 160, 1), dtype=np.uint8)
+            first_read = backend.read_batch_into(inds, buf)
+        assert backend.grayscale is True
+        np.testing.assert_array_equal(first_read, ref)
+        np.testing.assert_array_equal(backend.get_frames(inds), ref)
+
+        # A single frame is read the same way.
+        np.testing.assert_array_equal(backend.get_frames([0]), ref[:1])
+    finally:
+        backend.close()
+
+    single = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=None)
+    try:
+        buf = np.empty((1, 160, 160, 1), dtype=np.uint8)
+        np.testing.assert_array_equal(single.read_batch_into([0], buf), ref[:1])
+    finally:
+        single.close()
+
+
+@pytest.mark.parametrize(
+    "h, w, pix_fmt",
+    [(64, 80, "yuv420p"), (64, 80, "yuvj420p"), (720, 1280, "yuv420p")],
+)
+def test_nvdec_reader_color_matches_pyav(tmp_path, h, w, pix_fmt):
+    """Color frames from NVDECVideoReader are the ones the pyav backend reads.
+
+    With a GPU this checks the NV12 -> RGB conversion of the reader, including for
+    HD video, where NVDEC's own conversion would use another matrix (BT.709).
+    """
+    pytest.importorskip("av")
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_color.mp4", n_frames=6, h=h, w=w, color=True, pix_fmt=pix_fmt
+    )
+    inds = [0, 2, 5]
+
+    ref_backend = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=False)
+    try:
+        ref = ref_backend.get_frames(inds)
+    finally:
+        ref_backend.close()
+
+    with NVDECVideoReader(clip, grayscale=False) as reader:
+        assert reader.shape == (6, h, w, 3)
+        np.testing.assert_array_equal(reader.read_batch(inds), ref)
+
+
+def test_nvdec_reader_color_odd_size_falls_back(tmp_path):
+    """Color video with an odd frame size is read with pyav, never with NVDEC."""
+    pytest.importorskip("av")
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_odd.mp4",
+        n_frames=6,
+        h=50,
+        w=65,
+        color=True,
+        pix_fmt="yuv444p",
+    )
+
+    with NVDECVideoReader(clip, grayscale=False) as reader:
+        assert reader.using_nvdec is False
+        assert "even frame dimensions" in reader.fallback_reason
+        ref_backend = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=False)
+        try:
+            np.testing.assert_array_equal(
+                reader.read_batch([0, 5]), ref_backend.get_frames([0, 5])
+            )
+        finally:
+            ref_backend.close()
+
+
+@pytest.mark.parametrize("codec", ["libx264", "libx265"])
+@pytest.mark.parametrize("color", [False, True])
+def test_nvdec_reader_random_access(tmp_path, codec, color):
+    """NVDECVideoReader returns the right frames when reads jump back and ahead.
+
+    With a GPU this checks seeking to keyframes, with B-frames and (for HEVC) the
+    open GOPs that x265 writes by default.
+    """
+    pytest.importorskip("av")
+    n = 400
+    options = (
+        {"crf": "20", "preset": "veryfast", "g": "12", "bf": "3"}
+        if codec == "libx264"
+        else {"crf": "20", "preset": "ultrafast", "x265-params": "keyint=12:bframes=3"}
+    )
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_seek.mp4",
+        n_frames=n,
+        h=160,
+        w=160,
+        color=color,
+        codec=codec,
+        options=options,
+    )
+
+    ref_backend = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=not color)
+    try:
+        ref = ref_backend.get_frames(list(range(n)))
+    finally:
+        ref_backend.close()
+
+    with NVDECVideoReader(clip, grayscale=not color) as reader:
+        batches = [
+            [0, 1, 2],
+            [n - 1],  # Far ahead.
+            [5, 4],  # Back, and out of order.
+            [11, 12, 13],  # Around a keyframe.
+            [350, 35, 350, 36],  # Ahead and back in one batch, with a repeat.
+            [n - 2, n - 1],
+            [0],
+        ]
+        for inds in batches:
+            np.testing.assert_array_equal(reader.read_batch(inds), ref[inds])
+
+        with pytest.raises(IndexError):
+            reader.read_batch([n])
+        # The reader still works after a failed read.
+        np.testing.assert_array_equal(reader.read_batch([7, 300]), ref[[7, 300]])
+
+
+def test_pyav_random_access_open_gop(tmp_path):
+    """The pyav backend reads the frames just before each keyframe of an open GOP.
+
+    x265 writes open GOPs by default: the B-frames shown just before a keyframe
+    are stored after it. A seek for one of them lands on that keyframe, whose
+    decoder drops them, so the keyframe used to be returned in their place.
+    """
+    pytest.importorskip("av")
+    n = 60
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_open_gop.mp4",
+        n_frames=n,
+        h=160,
+        w=160,
+        codec="libx265",
+        options={
+            "crf": "20",
+            "preset": "ultrafast",
+            "x265-params": "keyint=12:bframes=3",
+        },
+    )
+
+    in_order = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=True)
+    try:
+        ref = in_order.get_frames(list(range(n)))
+    finally:
+        in_order.close()
+    # Every frame is different, so a wrong frame cannot pass for the right one.
+    assert all(not np.array_equal(ref[i], ref[i + 1]) for i in range(n - 1))
+
+    backend = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=True)
+    try:
+        for frame_idx in reversed(range(n)):
+            np.testing.assert_array_equal(backend.get_frame(frame_idx), ref[frame_idx])
+        inds = [35, 11, 47, 23]
+        buf = np.empty((4, 160, 160, 1), dtype=np.uint8)
+        np.testing.assert_array_equal(backend.read_batch_into(inds, buf), ref[inds])
+    finally:
+        backend.close()
+
+
+def test_pyav_random_access_avi_with_b_frames(tmp_path):
+    """The pyav backend reads the right frames from an AVI that has B-frames.
+
+    AVI stores no presentation timestamps, so the frame a seek lands on cannot be
+    told from its timestamp; such videos are read by decoding from the start.
+    """
+    pytest.importorskip("av")
+    n = 40
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_b_frames.avi",
+        n_frames=n,
+        options={"crf": "18", "preset": "medium", "bf": "3"},
+    )
+
+    in_order = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=True)
+    try:
+        ref = in_order.get_frames(list(range(n)))
+    finally:
+        in_order.close()
+    assert all(not np.array_equal(ref[i], ref[i + 1]) for i in range(n - 1))
+
+    backend = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=True)
+    try:
+        for frame_idx in reversed(range(n)):
+            np.testing.assert_array_equal(backend.get_frame(frame_idx), ref[frame_idx])
+        inds = [30, 3, 17, 3]
+        buf = np.empty((4, 64, 80, 1), dtype=np.uint8)
+        np.testing.assert_array_equal(backend.read_batch_into(inds, buf), ref[inds])
+    finally:
+        backend.close()
