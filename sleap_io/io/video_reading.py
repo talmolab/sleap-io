@@ -114,7 +114,26 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                         except (ValueError, av.FFmpegError):
                             pass
                 thread_type = None
+            if kwargs.get("constant_framerate") is None and self._unreliable_pts():
+                kwargs["constant_framerate"] = False
             return super().read(thread_type=thread_type, **kwargs)
+
+        def _unreliable_pts(self) -> bool:
+            """Whether frame timestamps cannot be used to seek in this video.
+
+            AVI stores no presentation timestamps. With B-frames, FFmpeg hands out
+            the timestamps in the order the frames are stored, not shown, so the
+            index of a keyframe cannot be told from its timestamp after a seek.
+            Such videos are read by decoding from the start instead.
+            """
+            unreliable = self.__dict__.get("_unreliable_pts_cache")
+            if unreliable is None:
+                unreliable = bool(
+                    self._container.format.name == "avi"
+                    and self._video_stream.codec_context.has_b_frames
+                )
+                self._unreliable_pts_cache = unreliable
+            return unreliable
 
         def _reformat(self, frame, *, format: str):
             """Reformat `frame` to `format` with PyAV 15 color tags and fork safety."""
@@ -180,6 +199,7 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             direct stride-aware plane unpacking for `"rgb24"` with fork-safe BT.601
             swscale, returning C-contiguous arrays even for padded row strides.
             """
+            self._last_frame = frame
             if format in ("gray", "gray8"):
                 return self._extract_y_plane(frame)
 
@@ -208,6 +228,14 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                 frame = self._reformat(frame, format=format)
                 format = None
             return super()._unpack_frame(frame, format=format)
+
+        def last_frame_gray(self) -> np.ndarray:
+            """Return the frame that `read` returned last as `(H, W)` grayscale.
+
+            The frame is not decoded again and the reader does not seek, so this
+            is safe in files where seeking is not (H.264 with B-frames in AVI).
+            """
+            return self._extract_y_plane(self._last_frame)
 
         def _extract_y_plane_into(self, frame, dst_2d: np.ndarray) -> None:
             """Extract an 8-bit grayscale frame directly into preallocated `dst_2d`."""
@@ -335,7 +363,7 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
 
             if constant_framerate is None:
                 variable_fps = bool(self._container.format.flags & 0x400)
-                constant_framerate = not variable_fps
+                constant_framerate = not variable_fps and not self._unreliable_pts()
 
             for k, idx in enumerate(inds):
                 if idx < 0:
@@ -370,13 +398,23 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
 
             stream = self._video_stream
             pts_delta = (1 / stream.guessed_rate) / stream.time_base
-            index_pts = int(index * pts_delta)
 
             # Find the keyframe at or before the requested frame, and its index.
-            self._container.seek(index_pts, stream=stream)
-            keyframe = next(self._container.decode(video=0))
-            keyframe_pts = int(keyframe.pts * keyframe.time_base / stream.time_base)
-            keyframe_index = keyframe_pts // pts_delta
+            seek_index = index
+            while True:
+                index_pts = int(seek_index * pts_delta)
+                self._container.seek(index_pts, stream=stream)
+                keyframe = next(self._container.decode(video=0))
+                keyframe_pts = int(keyframe.pts * keyframe.time_base / stream.time_base)
+                keyframe_index = keyframe_pts // pts_delta
+                if keyframe_index <= index or seek_index == 0:
+                    break
+                # The seek goes by where frames are stored, so a frame that is
+                # shown just before a keyframe but stored after it (the leading
+                # frames of an open GOP, which x265 writes by default) lands on
+                # that keyframe, and the decoder then drops the frame asked for.
+                # Start from an earlier keyframe, which decodes it.
+                seek_index = max(0, seek_index - 32)
 
             # Seek back to it with a new iterator, then decode up to the frame.
             self._container.seek(index_pts, stream=stream)
@@ -1727,6 +1765,26 @@ class MediaVideo(VideoBackend):
             raise IndexError(f"Failed to read frame index {frame_idx}.")
         return _opencv_bgr_to_gray(img)
 
+    def _read_frame_pyav_rgb_and_gray(
+        self, frame_idx: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Read a frame via PyAV as `(H, W, 3)` RGB and `(H, W, 1)` grayscale.
+
+        The frame is decoded once. The grayscale array is the one grayscale reads
+        return (the luminance plane), which can differ by a level or two from the
+        red channel of the RGB array (chroma noise, full-range and 10-bit video).
+        """
+
+        def _read_from(reader) -> tuple[np.ndarray, np.ndarray]:
+            rgb = reader.read(index=frame_idx, **self._imageio_read_kwargs)
+            gray = np.ascontiguousarray(reader.last_frame_gray()[..., None])
+            return rgb, gray
+
+        if self.keep_open:
+            return _read_from(self.reader)
+        with iio.imopen(self.filename, "r", plugin=self._imageio_plugin) as reader:
+            return _read_from(reader)
+
     def _read_frame_pyav_gray(self, frame_idx: int) -> np.ndarray:
         """Read a single C-contiguous `(H, W, 1)` frame via PyAV direct Y-plane."""
         kwargs = {**self._imageio_read_kwargs, "format": "gray"}
@@ -1826,9 +1884,15 @@ class MediaVideo(VideoBackend):
         # Auto-detect grayscale on first call without losing sequential position.
         start_k = 0
         if self.grayscale is None:
-            first_rgb = self._read_frame(inds[0])
+            if self.plugin == "pyav":
+                # pyav reads grayscale from the luminance plane, so take the first
+                # frame from it too, not from the red channel like OpenCV.
+                first_rgb, first_gray = self._read_frame_pyav_rgb_and_gray(inds[0])
+            else:
+                first_rgb = self._read_frame(inds[0])
+                first_gray = _to_single_channel(first_rgb)
             self.detect_grayscale(first_rgb)
-            first = _to_single_channel(first_rgb) if self.grayscale else first_rgb
+            first = first_gray if self.grayscale else first_rgb
             if out.shape[1:] != first.shape:
                 raise ValueError(
                     f"out frame shape {out.shape[1:]} does not match "
@@ -1940,10 +2004,15 @@ class MediaVideo(VideoBackend):
             return super(MediaVideo, self).get_frames(frame_inds)
 
         if self.grayscale is None and self.plugin in ("opencv", "pyav"):
-            first_rgb = self._read_frame(frame_inds[0])
+            if self.plugin == "pyav":
+                # pyav reads grayscale from the luminance plane, so take the first
+                # frame from it too, not from the red channel like OpenCV.
+                first_rgb, first = self._read_frame_pyav_rgb_and_gray(frame_inds[0])
+            else:
+                first_rgb = self._read_frame(frame_inds[0])
+                first = _to_single_channel(first_rgb)
             self.detect_grayscale(first_rgb)
             if self.grayscale:
-                first = _to_single_channel(first_rgb)
                 if len(frame_inds) == 1:
                     return np.ascontiguousarray(first[None, ...])
                 rest = self._read_frames_gray(frame_inds[1:])
