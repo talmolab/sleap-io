@@ -2,6 +2,7 @@
 
 import copy
 import pickle
+import warnings
 
 import numpy as np
 import pytest
@@ -1464,6 +1465,180 @@ def test_old_dtype_upgraded_on_init():
     inst = Instance(points=old, skeleton=Skeleton(["A"]))
     assert inst.points["verified"][0]
     assert inst.points["labeled"][0]
+
+
+class _StrKey(str):
+    """A `str` subclass used as an index key."""
+
+
+# Index keys for a 3-point array: (key, the same key with the `complete` alias
+# resolved, whether the alias is used).
+_POINTS_KEYS = [
+    (1, 1, False),
+    (-1, -1, False),
+    (np.int64(1), 1, False),
+    (slice(0, 2), slice(0, 2), False),
+    (slice(None, None, -1), slice(None, None, -1), False),
+    (Ellipsis, Ellipsis, False),
+    ((0,), (0,), False),
+    ((slice(None),), (slice(None),), False),
+    ((Ellipsis, 0), (Ellipsis, 0), False),
+    (([0, 2],), ([0, 2],), False),
+    (np.array([0, 2]), np.array([0, 2]), False),
+    (np.array([True, False, True]), np.array([True, False, True]), False),
+    ([0, 2], [0, 2], False),
+    ([True, False, True], [True, False, True], False),
+    ([], [], False),
+    ("xy", "xy", False),
+    ("visible", "visible", False),
+    ("name", "name", False),
+    (np.str_("xy"), "xy", False),
+    (_StrKey("xy"), "xy", False),
+    (["xy", "visible"], ["xy", "visible"], False),
+    ("complete", "verified", True),
+    (np.str_("complete"), "verified", True),
+    (_StrKey("complete"), "verified", True),
+    (["xy", "complete"], ["xy", "verified"], True),
+]
+
+
+def _key_id(key) -> str:
+    """Name a parametrized index key by its type and value."""
+    return f"{type(key).__name__}-{key!r}"
+
+
+def _filled_points(cls) -> PointsArray:
+    """Return 3 points of `cls` with distinct, finite values in every field."""
+    n_cols = 6 if cls is PredictedPointsArray else 5
+    points = cls.from_array(np.arange(3 * n_cols, dtype=float).reshape(3, n_cols))
+    points["name"] = ["a", "b", "c"]
+    return points
+
+
+def _plain(points: np.ndarray) -> np.ndarray:
+    """Return a plain structured `ndarray` copy of `points`, with no field alias."""
+    return np.asarray(points).copy().view(np.ndarray).view(points.dtype.descr)
+
+
+def _alias_warnings(fn) -> list:
+    """Call `fn` and return the categories of the warnings it raised."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fn()
+    return [w.category for w in caught]
+
+
+@pytest.mark.parametrize("cls", [PointsArray, PredictedPointsArray])
+@pytest.mark.parametrize("key,plain_key,warns", _POINTS_KEYS, ids=_key_id)
+def test_points_getitem_matches_plain_array(cls, key, plain_key, warns):
+    """Indexing a points array matches a plain array indexed by the resolved key."""
+    points = _filled_points(cls)
+    result = []
+    categories = _alias_warnings(lambda: result.append(points[key]))
+    assert categories == ([DeprecationWarning] if warns else [])
+    assert_equal(result[0], _plain(points)[plain_key])
+    assert type(result[0]) is type(np.ndarray.__getitem__(points, plain_key))
+
+
+@pytest.mark.parametrize("cls", [PointsArray, PredictedPointsArray])
+@pytest.mark.parametrize("key,plain_key,warns", _POINTS_KEYS, ids=_key_id)
+def test_points_setitem_matches_plain_array(cls, key, plain_key, warns):
+    """Setting a points array matches a plain array set with the resolved key."""
+    points = _filled_points(cls)
+    expected = _plain(points)
+    value = _plain(points)[::-1].copy()[plain_key]
+
+    def assign():
+        points[key] = value
+
+    categories = _alias_warnings(assign)
+    assert categories == ([DeprecationWarning] if warns else [])
+    expected[plain_key] = value
+    assert_equal(_plain(points), expected)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        1,
+        slice(None),
+        np.array([0, 2]),
+        "complete",
+        np.str_("complete"),
+        ["xy", "complete"],
+        "xy",
+    ],
+    ids=_key_id,
+)
+def test_points_old_dtype_indexes_complete_field(key):
+    """An array that still has a `complete` field is indexed as it is."""
+    old = np.zeros(3, dtype=OLD_POINTS_DTYPE)
+    old["xy"] = [[1, 2], [3, 4], [5, 6]]
+    old["complete"] = [True, False, True]
+    points = old.view(PointsArray)
+    result = []
+    assert _alias_warnings(lambda: result.append(points[key])) == []
+    assert_equal(result[0], old[key])
+
+    expected = old.copy()
+    expected[key] = old[::-1].copy()[key]
+    assert _alias_warnings(lambda: points.__setitem__(key, old[::-1].copy()[key])) == []
+    assert_equal(np.asarray(points).view(np.ndarray), expected)
+
+
+@pytest.mark.parametrize("key", [("xy", 0), (0, "xy"), (["xy"],)], ids=_key_id)
+def test_points_invalid_keys_raise_as_plain_array(key):
+    """Keys that a plain structured array rejects raise the same error."""
+    points = _filled_points(PredictedPointsArray)
+    with pytest.raises(IndexError) as plain_error:
+        _plain(points)[key]
+    with pytest.raises(IndexError) as error:
+        points[key]
+    assert str(error.value) == str(plain_error.value)
+    with pytest.raises(IndexError):
+        points[key] = 0
+
+
+@pytest.mark.parametrize("cls", [PointsArray, PredictedPointsArray])
+@pytest.mark.parametrize(
+    "key,plain_key,warns",
+    [
+        ("xy", "xy", False),
+        ("labeled", "labeled", False),
+        (0, 0, False),
+        (-1, -1, False),
+        (np.int64(1), 1, False),
+        (np.str_("xy"), "xy", False),
+        (_StrKey("xy"), "xy", False),
+        (["xy", "visible"], ["xy", "visible"], False),
+        ("complete", "verified", True),
+        (np.str_("complete"), "verified", True),
+        (_StrKey("complete"), "verified", True),
+        (["xy", "complete"], ["xy", "verified"], True),
+    ],
+    ids=_key_id,
+)
+def test_point_record_matches_plain_record(cls, key, plain_key, warns):
+    """Indexing one point matches a plain record indexed by the resolved key."""
+    points = _filled_points(cls)
+    plain = _plain(points)
+    result = []
+    categories = _alias_warnings(lambda: result.append(points[1][key]))
+    assert categories == ([DeprecationWarning] if warns else [])
+    assert_equal(result[0], plain[1][plain_key])
+
+    if isinstance(plain_key, list):
+        return  # A record does not take assignment to several fields at once.
+    value = plain[2][plain_key]
+    record = points[1]
+
+    def assign():
+        record[key] = value
+
+    categories = _alias_warnings(assign)
+    assert categories == ([DeprecationWarning] if warns else [])
+    plain[1][plain_key] = value
+    assert_equal(_plain(points), plain)
 
 
 @pytest.mark.parametrize("state_as_tuple", [False, True])
