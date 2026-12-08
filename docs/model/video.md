@@ -133,6 +133,7 @@ The `Video` class delegates frame reading to a backend that matches the file typ
 | `MediaVideo` | MP4, AVI, MOV, MJ2, MKV | Standard video files via imageio/ffmpeg, OpenCV, or PyAV |
 | `HDF5Video` | H5, HDF5, SLP | Frames stored as datasets in HDF5 files |
 | `ImageVideo` | PNG, JPG, JPEG, TIF, TIFF, BMP | Ordered sequences of image files |
+| `TiffVideo` | TIF, TIFF | Stacks of frames in one TIFF file (see [TIFF stacks](#tiff-stacks)) |
 | `SeqVideo` | SEQ | Norpix .seq high-speed video files (StreamPix) |
 
 The full list of supported extensions is available via `Video.EXTS`:
@@ -229,6 +230,24 @@ Before decoding, the reader checks that the GPU can decode the video. When it ca
 
 Frames are identical to the ones PyAV reads, in grayscale and in color, for codecs that every decoder decodes to the same pixels (H.264, HEVC, VP9). For color, this holds on x86 machines: on ARM (aarch64) ones, FFmpeg converts color to RGB with different code, so PyAV's color frames can differ slightly from the GPU's. Grayscale frames don't go through that conversion. Color video is decoded on the GPU when it is 4:2:0 with an even width and height, which nearly all video is; otherwise it is read with PyAV. Frames are decoded in order: reading a frame before the last one read, or far ahead of it, seeks to the keyframe before it. Variable frame rate videos are sought by the timestamp of every frame (see [above](#variable-frame-rate-videos)). Videos whose container has no index or no timestamps to seek by (AVI files with B-frames) are decoded from the start instead.
 
+### TIFF stacks
+
+A TIFF file can hold a whole stack of frames, in one of several layouts. sleap-io works the layout out from the shape of the stack and the size of its first page. A stack with one frame per page, which is what most software saves, is read that way unless it has as many frames as rows or its frames are 1 or 3 pixels wide. If the frames look wrong, pass the layout as `format`:
+
+```python
+video = sio.load_video("stack.tif", format="THW")
+```
+
+| `format` | Layout of the stack |
+|---|---|
+| `"THW"` | `(frames, height, width)` |
+| `"HWT"` | `(height, width, frames)` |
+| `"THWC"` | `(frames, height, width, channels)` |
+| `"CHWT"` | `(channels, height, width, frames)` |
+| `"multi_page"` | Separate images, one per frame |
+
+The layout is saved in SLP files when the video is open, so labels stay on the same frames.
+
 ## Embedded videos
 
 When [`Labels`](labels.md) are saved as `.pkg.slp` files with embedded frames, the video data is stored inside the HDF5 file. In this case, the `Video` will have an `HDF5Video` backend pointing to the embedded dataset, and the `source_video` attribute will reference the original video:
@@ -320,7 +339,7 @@ new_video = video.save("output.mp4", fps=60)         # Override output FPS
 | `.slp` | `HDF5Video` | SLEAP labels with embedded frames |
 | `.png` | `ImageVideo` | PNG image sequence |
 | `.jpg`, `.jpeg` | `ImageVideo` | JPEG image sequence |
-| `.tif`, `.tiff` | `ImageVideo` | TIFF image sequence |
+| `.tif`, `.tiff` | `ImageVideo` or `TiffVideo` | TIFF image sequence, or a stack of frames in one file |
 | `.bmp` | `ImageVideo` | BMP image sequence |
 | `.seq` | `SeqVideo` | Norpix .seq high-speed video (StreamPix) |
 
