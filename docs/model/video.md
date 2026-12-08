@@ -232,7 +232,7 @@ Frames are identical to the ones PyAV reads, in grayscale and in color, for code
 
 ### TIFF stacks
 
-A TIFF file can hold a whole stack of frames, in one of several layouts. sleap-io uses the axes in the file if ImageJ, OME or tifffile metadata gives them, and otherwise works the layout out from the shape of the stack and the size of its first page. If the frames look wrong, pass the layout as `format`:
+A TIFF file can hold a whole stack of frames, in one of several layouts. sleap-io uses the axes in the file if ImageJ, OME or tifffile metadata gives them, and otherwise works the layout out from the shape of the stack and the size of its first page. If one page has several samples per pixel, samples that are colors (RGB, with or without alpha) are one image, and any other samples are frames. If the frames look wrong, pass the layout as `format`:
 
 ```python
 video = sio.load_video("stack.tif", format="THW")
