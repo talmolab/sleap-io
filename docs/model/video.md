@@ -232,16 +232,16 @@ Frames are identical to the ones PyAV reads, in grayscale and in color, for code
 
 ### TIFF stacks
 
-A TIFF file can hold a whole stack of frames, in one of several layouts. sleap-io works the layout out from the shape of the stack and the size of its first page. If the frames look wrong, pass the layout as `format`:
+A TIFF file can hold a whole stack of frames, in one of several layouts. sleap-io uses the axes in the file if ImageJ, OME or tifffile metadata gives them, and otherwise works the layout out from the shape of the stack and the size of its first page. If the frames look wrong, pass the layout as `format`:
 
 ```python
 video = sio.load_video("stack.tif", format="THW")
 ```
 
-These stacks need it, since axes metadata in the file is not used:
+Stacks that `tifffile.imwrite` or imageio saved without axes can need it:
 
-- **As many frames as rows.** 480 frames of 480x640 are read as `"HWT"`, like square frames. Pass `format="THW"`.
-- **Saved from a `(height, width, frames)` array** with the defaults of `tifffile.imwrite` or imageio, which write one row per page. Unless the frames are square, the rows are read as frames. Pass `format="HWT"`.
+- **As many frames as rows.** 480 frames of 480x640 are read as `"HWT"`, like square frames. Pass `format="THW"`, or save the stack with `tifffile.imwrite(path, stack, metadata={"axes": "TYX"})`.
+- **Saved from a `(height, width, frames)` array,** which is written one row per page by default. Unless the frames are square, the rows are read as frames. Pass `format="HWT"`.
 - **A color image saved as `(3, height, width)`.** It is read as three grayscale frames, as `tifffile` saves three grayscale frames the same way. Save it as `(height, width, 3)` instead.
 
 | `format` | Layout of the stack |
@@ -250,7 +250,7 @@ These stacks need it, since axes metadata in the file is not used:
 | `"HWT"` | `(height, width, frames)` |
 | `"THWC"` | `(frames, height, width, channels)` |
 | `"CHWT"` | `(channels, height, width, frames)` |
-| `"multi_page"` | Separate images, one per frame |
+| `"multi_page"` | One frame per page or separate image, such as every channel and depth slice of an ImageJ stack |
 
 The layout is saved in SLP files when the video is open, so labels stay on the same frames.
 
