@@ -36,7 +36,7 @@ from pytest_httpserver import HTTPServer
 from werkzeug.wrappers import Response
 from yarl import URL
 
-from sleap_io.io import _remote
+from sleap_io.io import _gdrive, _remote
 from sleap_io.io._gdrive import (
     _filename_from_disposition,
     _is_gdrive_url,
@@ -3044,3 +3044,30 @@ def test_download_ignores_netrc(httpserver, tmp_path, no_proxy_env, headers):
 
     sent = httpserver.log[0][0].headers.get("Authorization")
     assert sent == (headers or {}).get("Authorization")
+
+
+def test_download_gdrive_uses_shared_http_client(
+    httpserver, tmp_path, monkeypatch, no_proxy_env
+):
+    """Drive downloads use the environment's proxy and fail only on a stall."""
+    release = threading.Event()
+
+    def _stall():
+        yield b"x" * 10
+        release.wait(10)
+
+    httpserver.expect_request("/uc").respond_with_handler(
+        lambda request: Response(_stall(), headers={"Content-Length": "100"})
+    )
+    monkeypatch.setattr(
+        _gdrive, "_UC_URL_TEMPLATE", "http://drive.invalid/uc?id={file_id}"
+    )
+    monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.3)
+    no_proxy_env.setenv("http_proxy", httpserver.url_for(""))
+
+    try:
+        with pytest.raises(RemoteIOError, match="timeout"):
+            download("https://drive.google.com/uc?id=FILEID", tmp_path / "a.slp")
+    finally:
+        release.set()
+    assert httpserver.log[0][0].host == "drive.invalid"

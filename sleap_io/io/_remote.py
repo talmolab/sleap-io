@@ -947,7 +947,7 @@ def _redirect_target(prev_url, response):
 
 
 async def _safe_get_client(**client_kwargs: Any):
-    """Build the aiohttp.ClientSession used for all fsspec HTTP access.
+    """Build the aiohttp.ClientSession used for all HTTP access.
 
     A transfer may take as long as it needs: aiohttp's default 5 minute limit on
     the whole request is replaced by limits on connecting and on going without
