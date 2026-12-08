@@ -1231,6 +1231,7 @@ print(sio.get_default_image_plugin())  # "opencv"
     - [`set_default_image_plugin`](formats/#sleap_io.set_default_image_plugin): Set image encoding backend
     - [`get_default_video_plugin`](formats/#sleap_io.get_default_video_plugin): Get current video backend
     - [`get_default_image_plugin`](formats/#sleap_io.get_default_image_plugin): Get current image backend
+    - [`set_default_frame_timestamps`, `get_default_frame_timestamps`](model/video.md#variable-frame-rate-videos): Set or get how frames are found in variable frame rate videos
 
 ## Segmentation
 

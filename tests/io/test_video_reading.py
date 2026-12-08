@@ -4200,6 +4200,16 @@ def reset_default_frame_timestamps():
     set_default_frame_timestamps(None)
 
 
+def test_default_frame_timestamps_exported(reset_default_frame_timestamps):
+    """The process-wide default is set and read from the top-level package."""
+    for name in ("get_default_frame_timestamps", "set_default_frame_timestamps"):
+        assert name in sio.__all__
+    assert sio.get_default_frame_timestamps() is None
+    for mode in ("off", None):
+        sio.set_default_frame_timestamps(mode)
+        assert sio.get_default_frame_timestamps() == mode
+
+
 @pytest.mark.parametrize("plugin", ["opencv", "pyav"])
 def test_default_frame_timestamps(tmp_path, plugin, reset_default_frame_timestamps):
     """The process-wide default applies unless `frame_timestamps` is passed."""

@@ -201,10 +201,8 @@ video = sio.load_video("recording.mkv", frame_timestamps="scan")
 Without the option, the process-wide default applies. To change it for every video opened afterwards:
 
 ```python
-from sleap_io.io.video_reading import set_default_frame_timestamps
-
-set_default_frame_timestamps("off")   # find frames by frame rate, as before 0.10.0a2
-set_default_frame_timestamps(None)    # back to "auto"
+sio.set_default_frame_timestamps("off")   # find frames by frame rate, as before 0.10.0a2
+sio.set_default_frame_timestamps(None)    # back to "auto"
 ```
 
 A choice made for one video (here, with `video.open(frame_timestamps=...)`, or by setting `video.frame_timestamps`) wins over the default and is kept when the video is reopened, copied or pickled, or its plugin changes. The option is not saved with labels files, so videos loaded from one start with the default.

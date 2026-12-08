@@ -590,9 +590,9 @@ def set_default_frame_timestamps(mode: str | None) -> None:
         ValueError: If `mode` is not one of the above.
 
     Examples:
-        >>> from sleap_io.io.video_reading import set_default_frame_timestamps
-        >>> set_default_frame_timestamps("off")
-        >>> set_default_frame_timestamps(None)  # Clear preference
+        >>> import sleap_io as sio
+        >>> sio.set_default_frame_timestamps("off")
+        >>> sio.set_default_frame_timestamps(None)  # Clear preference
     """
     global _default_frame_timestamps
     if mode is not None and mode not in FRAME_TIMESTAMP_MODES:
@@ -610,9 +610,12 @@ def get_default_frame_timestamps() -> str | None:
         case videos are opened with "auto".
 
     Examples:
-        >>> from sleap_io.io.video_reading import get_default_frame_timestamps
-        >>> get_default_frame_timestamps()
+        >>> import sleap_io as sio
+        >>> sio.get_default_frame_timestamps()
         None
+        >>> sio.set_default_frame_timestamps("off")
+        >>> sio.get_default_frame_timestamps()
+        'off'
     """
     return _default_frame_timestamps
 

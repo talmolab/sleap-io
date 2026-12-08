@@ -63,9 +63,9 @@ In those videos, a read that jumps to a frame used to land on another frame, oft
 **To read frames as before,** run this first, before loading any labels or videos:
 
 ```python
-from sleap_io.io.video_reading import set_default_frame_timestamps
+import sleap_io as sio
 
-set_default_frame_timestamps("off")
+sio.set_default_frame_timestamps("off")
 ```
 
 It holds for the current process, so run it in worker processes too if they start fresh. For one video, pass `frame_timestamps="off"` to `sio.load_video`, or call `video.open(frame_timestamps="off")`; the choice is kept when that video is reopened, copied or pickled. It is not saved in labels files, so make it again after loading one.

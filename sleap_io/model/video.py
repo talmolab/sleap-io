@@ -176,6 +176,8 @@ class Video:
         VideoBackend: The backend interface for reading video data.
         sleap_io.set_default_video_plugin: Set global default plugin.
         sleap_io.get_default_video_plugin: Get current default plugin.
+        sleap_io.set_default_frame_timestamps: Set global default frame timestamps.
+        sleap_io.get_default_frame_timestamps: Get current default frame timestamps.
     """
 
     filename: str | list[str]
