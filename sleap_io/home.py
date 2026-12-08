@@ -178,9 +178,10 @@ def sensitive_paths(
 ) -> list[Path]:
     """Every path that holds SLEAP secrets, for exclusion lists.
 
-    Covers the sensitive folders where they resolve now (honoring overrides),
-    where they live with no override, and the legacy folder names (which may be
-    compatibility links to the new ones). Model caches and legacy SLEAP's
+    Covers the sensitive folders where they resolve now (honoring overrides), in
+    `$SLEAP_HOME` and in `~/.sleap` even when an override points elsewhere (an
+    earlier run may have left secrets there), and the legacy folder names (which
+    may be compatibility links to the new ones). Model caches and legacy SLEAP's
     preferences are deliberately not included: they hold nothing secret, and jobs
     on a worker read and fill the model cache.
 
@@ -196,6 +197,7 @@ def sensitive_paths(
     for name in SENSITIVE_FOLDERS:
         candidates = [
             sleap_home_path(name, home=base, env=env),
+            sleap_home(home=base, env=env) / name,
             base / ROOT_DIR_NAME / name,
             *legacy_paths(name, home=base),
         ]
