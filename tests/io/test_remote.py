@@ -75,10 +75,12 @@ from sleap_io.io._remote import (
     _resolve_target_path,
     _retry_after_seconds,
     _retry_sleep_seconds,
+    _safe_get_client,
     _sniff_format,
     _status_from_exception,
     _strip_cross_origin_headers,
     _warn_if_old_aiohttp,
+    _warn_proxies_off,
     clear_remote_cache,
     download,
     open_remote_h5,
@@ -3046,11 +3048,32 @@ def test_download_ignores_netrc(httpserver, tmp_path, no_proxy_env, headers):
     assert sent == (headers or {}).get("Authorization")
 
 
+def test_http_client_gives_up_proxies_if_netrc_cannot_be_blocked(monkeypatch):
+    """If aiohttp drops its private netrc method, warn once and send no logins."""
+    monkeypatch.delattr(aiohttp.ClientSession, "_get_netrc_auth")
+    _warn_proxies_off.cache_clear()
+
+    async def _trusts_env():
+        async with await _safe_get_client() as session:
+            return session.trust_env
+
+    with pytest.warns(RuntimeWarning, match="ignoring proxy settings") as record:
+        assert not asyncio.run(_trusts_env())
+        assert not asyncio.run(_trusts_env())
+    assert len(record) == 1
+    _warn_proxies_off.cache_clear()
+
+
 def test_download_gdrive_uses_shared_http_client(
     httpserver, tmp_path, monkeypatch, no_proxy_env
 ):
     """Drive downloads use the environment's proxy and fail only on a stall."""
+    sessions = []
     release = threading.Event()
+
+    async def _recording_client(**kwargs):
+        sessions.append(await _safe_get_client(**kwargs))
+        return sessions[-1]
 
     def _stall():
         yield b"x" * 10
@@ -3059,6 +3082,7 @@ def test_download_gdrive_uses_shared_http_client(
     httpserver.expect_request("/uc").respond_with_handler(
         lambda request: Response(_stall(), headers={"Content-Length": "100"})
     )
+    monkeypatch.setattr(_gdrive, "_safe_get_client", _recording_client)
     monkeypatch.setattr(
         _gdrive, "_UC_URL_TEMPLATE", "http://drive.invalid/uc?id={file_id}"
     )
@@ -3071,3 +3095,4 @@ def test_download_gdrive_uses_shared_http_client(
     finally:
         release.set()
     assert httpserver.log[0][0].host == "drive.invalid"
+    assert [session.timeout.total for session in sessions] == [None]
