@@ -242,7 +242,7 @@ Stacks that `tifffile.imwrite` or imageio saved without axes can need it:
 
 - **As many frames as rows.** 480 frames of 480x640 are read as `"HWT"`, like square frames. Pass `format="THW"`, or save the stack with `tifffile.imwrite(path, stack, metadata={"axes": "TYX"})`.
 - **Saved from a `(height, width, frames)` array,** which is written one row per page by default. Unless the frames are square, the rows are read as frames. Pass `format="HWT"`.
-- **A color image saved as `(3, height, width)`.** It is read as three grayscale frames, as `tifffile` saves three grayscale frames the same way. Save it as `(height, width, 3)` instead.
+- **A color image saved as `(3, height, width)`.** It is read as three grayscale frames, as `tifffile` saves three grayscale frames the same way. Pass `format="multi_page"`, or save it with `metadata={"axes": "SYX"}`.
 
 | `format` | Layout of the stack |
 |---|---|
