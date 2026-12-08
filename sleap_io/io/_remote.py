@@ -951,7 +951,8 @@ async def _safe_get_client(**client_kwargs: Any):
 
     A transfer may take as long as it needs: aiohttp's default 5 minute limit on
     the whole request is replaced by limits on connecting and on going without
-    data, so a dead connection still fails.
+    data, so a dead connection still fails. Proxies are taken from the environment
+    (``HTTP_PROXY``, ``HTTPS_PROXY``, ``NO_PROXY``).
 
     Installs an ``on_request_redirect`` trace hook that drops
     ``Authorization`` / ``Cookie`` / ``Proxy-Authorization`` headers when a
@@ -988,7 +989,13 @@ async def _safe_get_client(**client_kwargs: Any):
             sock_read=_SOCK_READ_TIMEOUT,
         ),
     )
-    return aiohttp.ClientSession(trace_configs=[trace_config], **client_kwargs)
+    client_kwargs.setdefault("trust_env", True)
+    session = aiohttp.ClientSession(trace_configs=[trace_config], **client_kwargs)
+    # ``trust_env`` also makes aiohttp log in to hosts listed in ``~/.netrc``. We
+    # only want the proxies: credentials are sent only when the caller passes them,
+    # and aiohttp raises if a netrc login meets an ``Authorization`` header.
+    session._get_netrc_auth = lambda host: None
+    return session
 
 
 def _identity_headers(headers: dict[str, str] | None) -> dict[str, str]:
@@ -1828,7 +1835,8 @@ def download(
     Drive) and returns the path.
 
     For ``http``/``https`` URLs, a transfer has no overall time limit but fails if
-    the connection stalls.
+    the connection stalls, and the ``HTTP_PROXY``, ``HTTPS_PROXY`` and ``NO_PROXY``
+    environment variables are respected.
 
     Args:
         url: The remote URL to download.

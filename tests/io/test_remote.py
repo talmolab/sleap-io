@@ -2928,8 +2928,18 @@ def test_download_gdrive_no_filename_dir_dest_raises(gdrive_uc_template, tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# HTTP client: timeouts
+# HTTP client: timeouts + proxies
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_proxy_env(monkeypatch):
+    """Clear proxy settings and netrc logins inherited from the environment."""
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.setenv("NETRC", os.devnull)
+    return monkeypatch
 
 
 def _chained_http_fs():
@@ -2950,7 +2960,7 @@ def test_http_client_has_no_total_timeout(make_fs):
 
 
 def test_download_outlasts_the_stall_timeout_while_data_flows(
-    httpserver, tmp_path, monkeypatch
+    httpserver, tmp_path, monkeypatch, no_proxy_env
 ):
     """The stall timeout restarts with every piece of data received."""
     monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.6)
@@ -2971,7 +2981,9 @@ def test_download_outlasts_the_stall_timeout_while_data_flows(
     assert path.read_bytes() == b"x" * 100
 
 
-def test_download_stalled_transfer_fails(httpserver, tmp_path, monkeypatch):
+def test_download_stalled_transfer_fails(
+    httpserver, tmp_path, monkeypatch, no_proxy_env
+):
     """A connection that goes silent partway fails and leaves nothing behind."""
     monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.3)
     release = threading.Event()
@@ -2990,3 +3002,45 @@ def test_download_stalled_transfer_fails(httpserver, tmp_path, monkeypatch):
     finally:
         release.set()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_download_uses_proxy_from_environment(httpserver, tmp_path, no_proxy_env):
+    """`HTTP_PROXY` is respected (the host itself does not resolve)."""
+    httpserver.expect_request("/labels.slp").respond_with_data(_HDF5_BODY)
+    no_proxy_env.setenv("http_proxy", httpserver.url_for(""))
+
+    path = download("http://files.invalid/labels.slp", tmp_path, progress=False)
+
+    assert path.read_bytes() == _HDF5_BODY
+    assert httpserver.log[0][0].host == "files.invalid"
+
+
+def test_download_respects_no_proxy(httpserver, tmp_path, no_proxy_env):
+    """A host listed in `NO_PROXY` is reached directly."""
+    httpserver.expect_request("/labels.slp").respond_with_data(_HDF5_BODY)
+    no_proxy_env.setenv("http_proxy", "http://proxy.invalid:3128")
+    no_proxy_env.setenv("no_proxy", httpserver.host)
+
+    path = download(httpserver.url_for("/labels.slp"), tmp_path, progress=False)
+
+    assert path.read_bytes() == _HDF5_BODY
+
+
+@pytest.mark.parametrize("headers", [None, {"Authorization": "Bearer token"}])
+def test_download_ignores_netrc(httpserver, tmp_path, no_proxy_env, headers):
+    """Reading proxies from the environment does not bring in netrc logins."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text("default login user password secret\n")
+    netrc.chmod(0o600)
+    no_proxy_env.setenv("NETRC", str(netrc))
+    httpserver.expect_request("/labels.slp").respond_with_data(_HDF5_BODY)
+
+    download(
+        httpserver.url_for("/labels.slp"),
+        tmp_path / "out.slp",
+        headers=headers,
+        progress=False,
+    )
+
+    sent = httpserver.log[0][0].headers.get("Authorization")
+    assert sent == (headers or {}).get("Authorization")
