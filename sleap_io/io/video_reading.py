@@ -3685,6 +3685,7 @@ class TiffVideo(VideoBackend):
     _cached_num_pages: int | None = attrs.field(
         default=None, init=False, repr=False, eq=False
     )
+    _is_one_array: bool = attrs.field(default=False, init=False, repr=False, eq=False)
 
     @staticmethod
     def is_multipage(filename: str) -> bool:
@@ -3764,12 +3765,14 @@ class TiffVideo(VideoBackend):
             filename: Path to the TIFF file.
 
         Returns:
-            "THW" or "THWC" for a stack of frames, "multi_page" if several axes (time,
-            depth, channels) make up the pages, "single_frame" for an image, or None if
-            the file does not say, which includes axes that tifffile guessed.
+            "THW" or "THWC" for a stack of frames, "multi_page" for pages to be read one
+            by one (several axes make up the pages, or the only page is a color image
+            that `ImageVideo` may not read whole), "single_frame" for other images, or
+            None if the file does not say, which includes axes that tifffile guessed.
         """
         try:
             with tifffile.TiffFile(filename) as tif:
+                page = tif.series[0].keyframe
                 kind, axes = tif.series[0].kind, tif.series[0].axes
                 if kind == "shaped":
                     # Written by tifffile, maybe with axes
@@ -3777,18 +3780,26 @@ class TiffVideo(VideoBackend):
         except Exception:
             return None
 
-        match = re.fullmatch("([^QS]*?)YX(S?)", axes.upper())
+        match = re.fullmatch("([^QS]*)(S?)YX(S?)", axes.upper())
         if match is None:
             return None
-        pages, samples = match.groups()
-        if kind in ("generic", "uniform"):
-            # Pages with no description are frames, but one alone can hold several
-            if pages != "I":
-                return None
-        elif kind not in ("imagej", "ome", "shaped"):
+        pages, planes, samples = match.groups()
+        is_described = kind in ("imagej", "ome", "shaped")
+        if not is_described and not (
+            kind in ("generic", "uniform") and pages in ("", "I")
+        ):
             return None
         if pages == "":
-            return "single_frame"
+            # An image if its samples are colors, else they may be frames
+            is_color = page.photometric == tifffile.PHOTOMETRIC.RGB or (
+                planes and is_described
+            )
+            if not (is_color and page.samplesperpixel in (3, 4)):
+                return None
+            is_rgb = not planes and page.samplesperpixel == 3
+            return "single_frame" if is_rgb else "multi_page"
+        if planes:
+            return None
         if len(pages) > 1 or (kind in ("imagej", "ome") and pages in "ZC"):
             return "multi_page"
         return "THWC" if samples else "THW"
@@ -3932,24 +3943,49 @@ class TiffVideo(VideoBackend):
                 self.format = "multi_page"
 
     def _num_pages(self) -> int:
-        """Return the number of pages if the file holds one array, else 0."""
+        """Return the number of pages shaped like the first, up to one that is not.
+
+        Returns 0 if tifffile can't read the file.
+        """
         if self._cached_num_pages is None:
             try:
                 with tifffile.TiffFile(self.filename) as tif:
-                    (series,) = tif.series
-                    self._cached_num_pages = series.size // series.keyframe.size
+                    first = tif.pages[0]
+                    self._is_one_array = len(tif.series) == 1
+                    if self._is_one_array:
+                        # Not all of its pages may be listed
+                        num_pages = tif.series[0].size // first.size
+                    else:
+                        num_pages = 0
+                        for page in tif.pages:
+                            if (page.shape, page.dtype) != (first.shape, first.dtype):
+                                break
+                            num_pages += 1
+                self._cached_num_pages = num_pages
             except Exception:
                 self._cached_num_pages = 0
         return self._cached_num_pages
 
-    def _read_pages(self) -> np.ndarray:
-        """Read a file that holds one array as `(pages, height, width, channels)`."""
+    def _read_pages(self, page_inds: list) -> np.ndarray:
+        """Read pages as `(pages, height, width, channels)`."""
         with tifffile.TiffFile(self.filename) as tif:
-            page = tif.series[0].keyframe
-            pages = tif.series[0].asarray().reshape((-1, *page.shape))
+            first = tif.pages[0]
+            if self._is_one_array:
+                pages = tif.series[0].asarray().reshape((-1, *first.shape))[page_inds]
+            else:
+                pages = np.stack([tif.pages[i].asarray() for i in page_inds])
         if pages.ndim == 3:
             return np.expand_dims(pages, axis=-1)
-        return np.moveaxis(pages, 1, -1) if page.axes.startswith("S") else pages
+        return np.moveaxis(pages, 1, -1) if first.axes.startswith("S") else pages
+
+    @property
+    def img_shape(self) -> tuple[int, int, int]:
+        """Shape of a single frame in the video, with the channels the frames have."""
+        test_img = self.read_test_frame()
+        height, width, channels = test_img.shape
+        if self.grayscale is None:
+            self.detect_grayscale(test_img)
+        return int(height), int(width), 1 if self.grayscale else int(channels)
 
     @property
     @_remote._redacting_errors()
@@ -4004,23 +4040,10 @@ class TiffVideo(VideoBackend):
             frame_inds: List of frame indices to read.
 
         Returns:
-            Frames as a numpy array of shape `(frames, height, width, channels)`,
-            without the alpha channel of RGBA frames.
-        """
-        frames = self._read_stored_frames(frame_inds)
-        return frames[..., :3] if frames.shape[-1] == 4 else frames
-
-    def _read_stored_frames(self, frame_inds: list) -> np.ndarray:
-        """Read multiple frames from the TIFF stack, with the channels it has.
-
-        Args:
-            frame_inds: List of frame indices to read.
-
-        Returns:
             Frames as a numpy array of shape `(frames, height, width, channels)`.
         """
         if self.format == "multi_page" and self._num_pages() > 0:
-            return self._read_pages()[frame_inds]
+            return self._read_pages(frame_inds)
         elif self.format == "multi_page":
             imgs = []
             for idx in frame_inds:
