@@ -18,7 +18,13 @@ import numpy as np
 from sleap_io.io import _remote
 from sleap_io.io._video_index import FRAME_TIMESTAMP_MODES
 from sleap_io.io.utils import is_file_accessible
-from sleap_io.io.video_reading import HDF5Video, ImageVideo, MediaVideo, VideoBackend
+from sleap_io.io.video_reading import (
+    HDF5Video,
+    ImageVideo,
+    MediaVideo,
+    TiffVideo,
+    VideoBackend,
+)
 from sleap_io.io.video_writing import VideoWriter
 from sleap_io.transform.points import crop_points, uncrop_points
 
@@ -361,6 +367,9 @@ class Video:
         backend_metadata = {}
         if kwargs.get("plugin") is not None and hasattr(backend, "plugin"):
             backend_metadata["plugin"] = backend.plugin
+        # Likewise for the layout of a TIFF stack, which may not be the detected one.
+        if kwargs.get("format") is not None and isinstance(backend, TiffVideo):
+            backend_metadata["format"] = backend.format
 
         # If filename is a directory, VideoBackend.from_filename will expand it
         # to a list of paths to images contained within the directory. In this
@@ -1043,6 +1052,9 @@ class Video:
 
         if "plugin" in self.backend_metadata:
             backend_kwargs["plugin"] = self.backend_metadata["plugin"]
+
+        if self.backend_metadata.get("format") in TiffVideo.FORMATS:
+            backend_kwargs["format"] = self.backend_metadata["format"]
 
         if self.frame_timestamps is not None:
             backend_kwargs["frame_timestamps"] = self.frame_timestamps

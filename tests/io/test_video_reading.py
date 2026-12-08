@@ -4269,3 +4269,36 @@ def test_read_batch_into_out_of_range(request, fixture_name, plugin, bad, crop):
         assert not (out[0] == 7).all()
     finally:
         backend.close()
+
+
+def test_tiff_explicit_format(tmp_path):
+    """An explicit `format` is used in place of the one guessed from the shape."""
+    n, h, w = 6, 20, 32
+    stack = np.random.default_rng(0).integers(0, 255, (n, h, w), dtype=np.uint8)
+    path = (tmp_path / "stack.tif").as_posix()
+    iio.imwrite(path, stack)
+    # A stack of frames that are not square is taken for (H, W, T) by default.
+    assert VideoBackend.from_filename(path).format == "HWT"
+
+    backend = VideoBackend.from_filename(path, format="THW", grayscale=True)
+    assert type(backend) is TiffVideo
+    assert backend.format == "THW"
+    assert backend.shape == (n, h, w, 1)
+    np.testing.assert_array_equal(backend.get_frames(range(n))[..., 0], stack)
+
+    # A layout that does not fit the file, and one that does not exist.
+    with pytest.raises(ValueError, match="cannot be read with format THWC"):
+        VideoBackend.from_filename(path, format="THWC").num_frames
+    with pytest.raises(ValueError, match="TIFF format must be one of"):
+        VideoBackend.from_filename(path, format="TWH")
+
+
+def test_tiff_explicit_format_narrow_frames(tmp_path):
+    """Frames 3 pixels wide are a stack, not an RGB image, if `format` says so."""
+    stack = np.arange(6 * 20 * 3, dtype=np.uint8).reshape(6, 20, 3)
+    path = (tmp_path / "stack.tif").as_posix()
+    iio.imwrite(path, stack)
+    assert type(VideoBackend.from_filename(path)) is ImageVideo
+    backend = VideoBackend.from_filename(path, format="THW", grayscale=True)
+    assert backend.shape == (6, 20, 3, 1)
+    np.testing.assert_array_equal(backend.get_frame(4)[..., 0], stack[4])

@@ -4,6 +4,7 @@ import copy
 import pickle
 from pathlib import Path
 
+import imageio.v3 as iio
 import numpy as np
 import pytest
 
@@ -1728,3 +1729,15 @@ def test_video_deepcopy_leaves_original(centered_pair_low_quality_path):
     copy.deepcopy(video)
     assert backend._open_reader is reader
     np.testing.assert_array_equal(video[3], video_copy[3])
+
+
+def test_video_tiff_format_survives(tmp_path):
+    """An explicit TIFF layout is kept when the video is reopened or copied."""
+    path = tmp_path / "stack.tif"
+    iio.imwrite(path, np.zeros((6, 20, 32), dtype=np.uint8))
+    video = Video.from_filename(path.as_posix(), format="THW")
+    assert video.shape == (6, 20, 32, 1)
+    assert copy.deepcopy(video).shape == (6, 20, 32, 1)
+    video.close()
+    video.open()
+    assert video.shape == (6, 20, 32, 1)

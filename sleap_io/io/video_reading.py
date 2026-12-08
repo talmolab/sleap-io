@@ -1194,12 +1194,21 @@ class VideoBackend:
                 filename, grayscale=grayscale, **_get_valid_kwargs(ImageVideo, kwargs)
             )
         elif ext_token.endswith(("tif", "tiff")):
-            # Detect TIFF format
-            format_type, metadata = TiffVideo.detect_format(filename)
+            tiff_kwargs = _get_valid_kwargs(TiffVideo, kwargs)
+            if tiff_kwargs.get("format") is not None:
+                # The caller knows the layout, which the shape alone may not tell.
+                if tiff_kwargs["format"] not in TiffVideo.FORMATS:
+                    raise ValueError(
+                        f"TIFF format must be one of {TiffVideo.FORMATS}, got "
+                        f"{tiff_kwargs['format']!r}."
+                    )
+                format_type, metadata = "explicit", {}
+            else:
+                # Detect TIFF format
+                format_type, metadata = TiffVideo.detect_format(filename)
 
-            if format_type in ("multi_page", "rank3_video", "rank4_video"):
+            if format_type in ("explicit", "multi_page", "rank3_video", "rank4_video"):
                 # Use TiffVideo for multi-page or multi-dimensional TIFFs
-                tiff_kwargs = _get_valid_kwargs(TiffVideo, kwargs)
                 # Add format if detected
                 if format_type in ("rank3_video", "rank4_video"):
                     tiff_kwargs["format"] = metadata.get("format")
@@ -3565,6 +3574,7 @@ class TiffVideo(VideoBackend):
     """
 
     EXTS = ("tif", "tiff")
+    FORMATS = ("multi_page", "THW", "HWT", "THWC", "CHWT")
     format: str | None = None
 
     @staticmethod
@@ -3746,9 +3756,13 @@ class TiffVideo(VideoBackend):
                     break
             return frame_count
         else:
-            # For rank3/rank4 formats, detect from shape
-            format_type, metadata = TiffVideo.detect_format(self.filename)
-            return metadata.get("n_frames", 1)
+            # For rank3/rank4 formats, the length of the time axis
+            shape = iio.imread(self.filename).shape
+            if len(shape) != len(self.format):
+                raise ValueError(
+                    f"TIFF of shape {shape} cannot be read with format {self.format}."
+                )
+            return int(shape[self.format.index("T")])
 
     def _read_frame(self, frame_idx: int) -> np.ndarray:
         """Read a single frame from the TIFF stack.
