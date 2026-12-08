@@ -3731,10 +3731,12 @@ class TiffVideo(VideoBackend):
                 return "single_frame", {"shape": shape}
             elif img.ndim == 3:
                 # Rank-3: could be HWC (single frame) or THW/HWT (video)
-                return TiffVideo._detect_rank3_format(shape)
+                page = TiffVideo._first_page_shape(filename)
+                return TiffVideo._detect_rank3_format(shape, page)
             elif img.ndim == 4:
                 # Rank-4: video with channels
-                return TiffVideo._detect_rank4_format(shape)
+                page = TiffVideo._first_page_shape(filename)
+                return TiffVideo._detect_rank4_format(shape, page)
             else:
                 return "single_frame", {"shape": shape}
 
@@ -3742,11 +3744,33 @@ class TiffVideo(VideoBackend):
             return "single_frame", {"shape": None}
 
     @staticmethod
-    def _detect_rank3_format(shape: tuple) -> tuple[str, dict]:
+    def _first_page_shape(filename: str) -> tuple[int, int, int] | None:
+        """Return the size of the first page of a TIFF file, from its tags.
+
+        Args:
+            filename: Path to the TIFF file.
+
+        Returns:
+            Tuple of (height, width, samples per pixel), or None if they can't be read.
+        """
+        import tifffile
+
+        try:
+            with tifffile.TiffFile(filename) as tif:
+                page = tif.series[0].keyframe
+                return page.imagelength, page.imagewidth, page.samplesperpixel
+        except Exception:
+            return None
+
+    @staticmethod
+    def _detect_rank3_format(
+        shape: tuple, page: tuple[int, int, int] | None = None
+    ) -> tuple[str, dict]:
         """Detect format for rank-3 TIFF files.
 
         Args:
             shape: Shape tuple (dim1, dim2, dim3)
+            page: Height, width and samples per pixel of the first page, if known.
 
         Returns:
             Tuple of (format_type, metadata)
@@ -3780,8 +3804,8 @@ class TiffVideo(VideoBackend):
                     "height": dim2,
                     "width": dim3,
                 }
-            else:
-                # Default to HWT format
+            elif page is not None and shape[:2] == page[:2]:
+                # One page that holds the frames as samples
                 return "rank3_video", {
                     "shape": shape,
                     "format": "HWT",
@@ -3789,21 +3813,34 @@ class TiffVideo(VideoBackend):
                     "width": dim2,
                     "n_frames": dim3,
                 }
+            else:
+                # Each page is a frame
+                return "rank3_video", {
+                    "shape": shape,
+                    "format": "THW",
+                    "n_frames": dim1,
+                    "height": dim2,
+                    "width": dim3,
+                }
 
     @staticmethod
-    def _detect_rank4_format(shape: tuple) -> tuple[str, dict]:
+    def _detect_rank4_format(
+        shape: tuple, page: tuple[int, int, int] | None = None
+    ) -> tuple[str, dict]:
         """Detect format for rank-4 TIFF files.
 
         Args:
             shape: Shape tuple (dim1, dim2, dim3, dim4)
+            page: Height, width and samples per pixel of the first page, if known.
 
         Returns:
             Tuple of (format_type, metadata)
         """
         dim1, dim2, dim3, dim4 = shape
 
-        # Check if first or last dimension is 1 or 3 (channels)
-        if dim1 in (1, 3):
+        # Check if first or last dimension is 1 or 3 (channels). A first dimension of 1
+        # or 3 counts frames instead if each page is a whole color frame.
+        if dim1 in (1, 3) and shape[1:] != page:
             # CHWT format
             return "rank4_video", {
                 "shape": shape,

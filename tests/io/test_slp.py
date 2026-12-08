@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 import shapely
 import simplejson as json
+import tifffile
 from numpy.testing import assert_equal
 from PIL import Image
 
@@ -15853,3 +15854,30 @@ def test_lazy_resave_without_videos_keeps_frames_on_their_videos(plain_and_packa
     with h5py.File(out, "r") as f:
         assert f["frames"]["video"].tolist() == [0]
     assert _where(load_slp(out)) == [("cam2", 3, 9.0)]
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_tiff_layout_stored_in_slp(tmp_path, stored):
+    """A TIFF layout stored in a file is used; without one, it is detected."""
+    tiff_path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(tiff_path, np.zeros((5, 32, 48), dtype=np.uint8))
+    slp_path = (tmp_path / "labels.slp").as_posix()
+    # Earlier versions detected this layout, and stored it if the video was open.
+    video = Video.from_filename(tiff_path, format="HWT")
+    save_slp(Labels(videos=[video]), slp_path)
+    if not stored:
+        with h5py.File(slp_path, "r+") as f:
+            record = json.loads(f["videos_json"][0])
+            del record["backend"]["format"]
+            f["videos_json"][0] = json.dumps(record)
+
+    for open_videos in (True, False):
+        video = load_slp(slp_path, open_videos=open_videos).video
+        video.open()
+        assert video.backend.format == ("HWT" if stored else "THW")
+        assert video.shape == ((48, 5, 32, 1) if stored else (5, 32, 48, 1))
+
+    # How to go back, as the upgrade notes say.
+    video.backend_metadata["format"] = "HWT"
+    video.open()
+    assert video.shape == (48, 5, 32, 1)
