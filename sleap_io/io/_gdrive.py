@@ -36,6 +36,7 @@ from sleap_io.io._remote import (
     RemoteIOError,
     _is_gdrive_url,
     _redact_url,
+    _safe_get_client,
 )
 
 # Re-export the pure-stdlib Drive detection helpers (defined in ``_remote`` so
@@ -479,7 +480,7 @@ async def _resolve_and_fetch(
     # uses a domain so this is a no-op there, but it is needed to carry the
     # interstitial cookie across the hop against a loopback test server).
     cookie_jar = aiohttp.CookieJar(unsafe=True)
-    async with aiohttp.ClientSession(
+    async with await _safe_get_client(
         headers=request_headers, cookie_jar=cookie_jar
     ) as session:
         for _ in range(_MAX_HOPS):

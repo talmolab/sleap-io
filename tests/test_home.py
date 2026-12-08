@@ -129,6 +129,8 @@ def test_sensitive_paths_follow_overrides(tmp_path):
     paths = home.sensitive_paths(home=tmp_path, env=env)
     assert tmp_path / "worker" in paths
     assert tmp_path / "root" / "app" in paths
+    # An earlier run without `SLEAP_CONNECT_HOME` may have left secrets here.
+    assert tmp_path / "root" / "connect" in paths
     # The default locations stay excluded too.
     assert tmp_path / ".sleap" / "connect" in paths
     assert tmp_path / ".sleap" / "app" in paths

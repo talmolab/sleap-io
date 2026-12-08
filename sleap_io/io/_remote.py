@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import importlib
 import io
 import os
@@ -165,6 +166,16 @@ _RETRY_BACKOFF_BASE = 0.2
 #: ``Retry-After`` value. Caps pathological ``Retry-After`` values from blocking
 #: a load indefinitely.
 _RETRY_BACKOFF_MAX = 30.0
+
+#: Seconds to wait for an HTTP connection, including any proxy handshake.
+_CONNECT_TIMEOUT = 60.0
+
+#: Seconds to wait for a single address to accept the connection.
+_SOCK_CONNECT_TIMEOUT = 30.0
+
+#: Seconds an HTTP request may go without receiving any data before it fails,
+#: including the wait for the response to start.
+_SOCK_READ_TIMEOUT = 60.0
 
 #: Pattern matching fsspec cache filenames (sha hex hashes, optional ``.tags``).
 _CACHE_KEY_PATTERN = re.compile(r"^[0-9a-f]{32,64}(\.tags)?$")
@@ -937,8 +948,28 @@ def _redirect_target(prev_url, response):
         return None
 
 
+@functools.lru_cache(maxsize=None)
+def _warn_proxies_off() -> None:
+    """Warn, once per process, that proxy settings are being ignored."""
+    warnings.warn(
+        "sleap-io does not know how to keep this version of aiohttp from sending "
+        "~/.netrc logins, so it is ignoring proxy settings for remote files.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
+
 async def _safe_get_client(**client_kwargs: Any):
-    """Build an aiohttp.ClientSession that strips sensitive headers on redirect.
+    """Build the aiohttp.ClientSession used for all HTTP access.
+
+    A transfer may take as long as it needs: aiohttp's default 5 minute limit on
+    the whole request is replaced by limits on connecting and on going without
+    data, so a dead connection still fails. The limit on going without data also
+    covers the wait for the response to start. Pass ``timeout`` to replace them.
+
+    Proxies are taken from the environment (``HTTP_PROXY``, ``HTTPS_PROXY``,
+    ``NO_PROXY``) or, on Windows and macOS when no proxy variables are set, from
+    the system's proxy settings.
 
     Installs an ``on_request_redirect`` trace hook that drops
     ``Authorization`` / ``Cookie`` / ``Proxy-Authorization`` headers when a
@@ -964,7 +995,30 @@ async def _safe_get_client(**client_kwargs: Any):
         _strip_cross_origin_headers(prev_url, target, params.headers)
 
     trace_config.on_request_redirect.append(on_redirect)
-    return aiohttp.ClientSession(trace_configs=[trace_config], **client_kwargs)
+
+    client_kwargs.setdefault(
+        "timeout",
+        aiohttp.ClientTimeout(
+            total=None,
+            connect=_CONNECT_TIMEOUT,
+            sock_connect=_SOCK_CONNECT_TIMEOUT,
+            sock_read=_SOCK_READ_TIMEOUT,
+        ),
+    )
+    # ``trust_env`` turns on proxies, but also makes aiohttp log in to hosts listed
+    # in ``~/.netrc``. We only want the proxies: credentials are sent only when the
+    # caller passes them, and aiohttp raises if a netrc login meets an
+    # ``Authorization`` header. The method is private, so if it is ever gone, give
+    # up the proxies rather than send logins.
+    trust_env = hasattr(aiohttp.ClientSession, "_get_netrc_auth")
+    if not trust_env:
+        _warn_proxies_off()
+    session = aiohttp.ClientSession(
+        trace_configs=[trace_config], trust_env=trust_env, **client_kwargs
+    )
+    # Not a plain assignment: in debug mode, aiohttp warns about those.
+    object.__setattr__(session, "_get_netrc_auth", lambda host: None)
+    return session
 
 
 def _identity_headers(headers: dict[str, str] | None) -> dict[str, str]:
@@ -1802,6 +1856,12 @@ def download(
     Unlike the streaming :func:`~sleap_io.load_slp` path, this writes the bytes
     to a local file (streamed to disk for HTTP/cloud, buffered in memory for
     Drive) and returns the path.
+
+    For ``http``/``https`` URLs, a transfer has no overall time limit, but fails if
+    the server sends nothing for 60 seconds, including before the response starts.
+    Proxies are taken from the ``HTTP_PROXY``, ``HTTPS_PROXY`` and ``NO_PROXY``
+    environment variables or, on Windows and macOS when no proxy variables are set,
+    from the system's proxy settings.
 
     Args:
         url: The remote URL to download.

@@ -13,6 +13,7 @@ live-internet test is marked ``@pytest.mark.live``.
 import asyncio
 import builtins
 import os
+import threading
 import time
 import traceback
 import urllib.parse
@@ -21,6 +22,8 @@ from collections import namedtuple
 from pathlib import Path, PureWindowsPath
 
 import aiohttp
+import fsspec
+import fsspec.asyn
 import pytest
 from aiohttp.client_reqrep import ConnectionKey
 from fsspec.implementations.cached import (
@@ -33,6 +36,7 @@ from pytest_httpserver import HTTPServer
 from werkzeug.wrappers import Response
 from yarl import URL
 
+from sleap_io.io import _gdrive, _remote
 from sleap_io.io._gdrive import (
     _filename_from_disposition,
     _is_gdrive_url,
@@ -71,10 +75,12 @@ from sleap_io.io._remote import (
     _resolve_target_path,
     _retry_after_seconds,
     _retry_sleep_seconds,
+    _safe_get_client,
     _sniff_format,
     _status_from_exception,
     _strip_cross_origin_headers,
     _warn_if_old_aiohttp,
+    _warn_proxies_off,
     clear_remote_cache,
     download,
     open_remote_h5,
@@ -2921,3 +2927,172 @@ def test_download_gdrive_no_filename_dir_dest_raises(gdrive_uc_template, tmp_pat
 
     with pytest.raises(ValueError, match="determine a destination filename"):
         download("https://drive.google.com/uc?id=FILEID", tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# HTTP client: timeouts + proxies
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_proxy_env(monkeypatch):
+    """Clear proxy settings and netrc logins inherited from the environment."""
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.setenv("NETRC", os.devnull)
+    return monkeypatch
+
+
+def _chained_http_fs():
+    """Build the HTTP filesystem behind `simplecache::`/`filecache::` opens."""
+    return fsspec.filesystem("http", **_http_inner_options(None))
+
+
+@pytest.mark.parametrize(
+    "make_fs", [lambda: _build_fsspec_filesystem("https"), _chained_http_fs]
+)
+def test_http_client_has_no_total_timeout(make_fs):
+    """A transfer may take any time, but connecting and stalls are bounded."""
+    fs = make_fs()
+    timeout = fsspec.asyn.sync(fs.loop, fs.set_session).timeout
+
+    assert timeout.total is None
+    assert timeout.connect and timeout.sock_connect and timeout.sock_read
+
+
+def test_download_outlasts_the_stall_timeout_while_data_flows(
+    httpserver, tmp_path, monkeypatch, no_proxy_env
+):
+    """The stall timeout restarts with every piece of data received."""
+    monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.6)
+
+    def _trickle():
+        for _ in range(10):
+            time.sleep(0.1)
+            yield b"x" * 10
+
+    httpserver.expect_request("/slow.slp").respond_with_handler(
+        lambda request: Response(_trickle(), headers={"Content-Length": "100"})
+    )
+
+    start = time.monotonic()
+    path = download(httpserver.url_for("/slow.slp"), tmp_path, progress=False)
+
+    assert time.monotonic() - start > 0.6
+    assert path.read_bytes() == b"x" * 100
+
+
+def test_download_stalled_transfer_fails(
+    httpserver, tmp_path, monkeypatch, no_proxy_env
+):
+    """A connection that goes silent partway fails and leaves nothing behind."""
+    monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.3)
+    release = threading.Event()
+
+    def _stall():
+        yield b"x" * 10
+        release.wait(10)
+
+    httpserver.expect_request("/dead.slp").respond_with_handler(
+        lambda request: Response(_stall(), headers={"Content-Length": "100"})
+    )
+
+    try:
+        with pytest.raises(RemoteIOError, match="timeout"):
+            download(httpserver.url_for("/dead.slp"), tmp_path, progress=False)
+    finally:
+        release.set()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_download_uses_proxy_from_environment(httpserver, tmp_path, no_proxy_env):
+    """`HTTP_PROXY` is respected (the host itself does not resolve)."""
+    httpserver.expect_request("/labels.slp").respond_with_data(_HDF5_BODY)
+    no_proxy_env.setenv("http_proxy", httpserver.url_for(""))
+
+    path = download("http://files.invalid/labels.slp", tmp_path, progress=False)
+
+    assert path.read_bytes() == _HDF5_BODY
+    assert httpserver.log[0][0].host == "files.invalid"
+
+
+def test_download_respects_no_proxy(httpserver, tmp_path, no_proxy_env):
+    """A host listed in `NO_PROXY` is reached directly."""
+    httpserver.expect_request("/labels.slp").respond_with_data(_HDF5_BODY)
+    no_proxy_env.setenv("http_proxy", "http://proxy.invalid:3128")
+    no_proxy_env.setenv("no_proxy", httpserver.host)
+
+    path = download(httpserver.url_for("/labels.slp"), tmp_path, progress=False)
+
+    assert path.read_bytes() == _HDF5_BODY
+
+
+@pytest.mark.parametrize("headers", [None, {"Authorization": "Bearer token"}])
+def test_download_ignores_netrc(httpserver, tmp_path, no_proxy_env, headers):
+    """Reading proxies from the environment does not bring in netrc logins."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text("default login user password secret\n")
+    netrc.chmod(0o600)
+    no_proxy_env.setenv("NETRC", str(netrc))
+    httpserver.expect_request("/labels.slp").respond_with_data(_HDF5_BODY)
+
+    download(
+        httpserver.url_for("/labels.slp"),
+        tmp_path / "out.slp",
+        headers=headers,
+        progress=False,
+    )
+
+    sent = httpserver.log[0][0].headers.get("Authorization")
+    assert sent == (headers or {}).get("Authorization")
+
+
+def test_http_client_gives_up_proxies_if_netrc_cannot_be_blocked(monkeypatch):
+    """If aiohttp drops its private netrc method, warn once and send no logins."""
+    monkeypatch.delattr(aiohttp.ClientSession, "_get_netrc_auth")
+    _warn_proxies_off.cache_clear()
+
+    async def _trusts_env():
+        async with await _safe_get_client() as session:
+            return session.trust_env
+
+    with pytest.warns(RuntimeWarning, match="ignoring proxy settings") as record:
+        assert not asyncio.run(_trusts_env())
+        assert not asyncio.run(_trusts_env())
+    assert len(record) == 1
+    _warn_proxies_off.cache_clear()
+
+
+def test_download_gdrive_uses_shared_http_client(
+    httpserver, tmp_path, monkeypatch, no_proxy_env
+):
+    """Drive downloads use the environment's proxy and fail only on a stall."""
+    sessions = []
+    release = threading.Event()
+
+    async def _recording_client(**kwargs):
+        sessions.append(await _safe_get_client(**kwargs))
+        return sessions[-1]
+
+    def _stall():
+        yield b"x" * 10
+        release.wait(10)
+
+    httpserver.expect_request("/uc").respond_with_handler(
+        lambda request: Response(_stall(), headers={"Content-Length": "100"})
+    )
+    monkeypatch.setattr(_gdrive, "_safe_get_client", _recording_client)
+    monkeypatch.setattr(
+        _gdrive, "_UC_URL_TEMPLATE", "http://drive.invalid/uc?id={file_id}"
+    )
+    monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.3)
+    no_proxy_env.setenv("http_proxy", httpserver.url_for(""))
+
+    try:
+        with pytest.raises(RemoteIOError, match="timeout"):
+            download("https://drive.google.com/uc?id=FILEID", tmp_path / "a.slp")
+    finally:
+        release.set()
+    assert httpserver.log[0][0].host == "drive.invalid"
+    assert [session.timeout.total for session in sessions] == [None]
