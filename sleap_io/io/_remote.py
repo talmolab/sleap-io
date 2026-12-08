@@ -166,6 +166,15 @@ _RETRY_BACKOFF_BASE = 0.2
 #: a load indefinitely.
 _RETRY_BACKOFF_MAX = 30.0
 
+#: Seconds to wait for an HTTP connection, including any proxy handshake.
+_CONNECT_TIMEOUT = 60.0
+
+#: Seconds to wait for a single address to accept the connection.
+_SOCK_CONNECT_TIMEOUT = 30.0
+
+#: Seconds an HTTP transfer may go without receiving any data before it fails.
+_SOCK_READ_TIMEOUT = 60.0
+
 #: Pattern matching fsspec cache filenames (sha hex hashes, optional ``.tags``).
 _CACHE_KEY_PATTERN = re.compile(r"^[0-9a-f]{32,64}(\.tags)?$")
 
@@ -938,7 +947,11 @@ def _redirect_target(prev_url, response):
 
 
 async def _safe_get_client(**client_kwargs: Any):
-    """Build an aiohttp.ClientSession that strips sensitive headers on redirect.
+    """Build the aiohttp.ClientSession used for all fsspec HTTP access.
+
+    A transfer may take as long as it needs: aiohttp's default 5 minute limit on
+    the whole request is replaced by limits on connecting and on going without
+    data, so a dead connection still fails.
 
     Installs an ``on_request_redirect`` trace hook that drops
     ``Authorization`` / ``Cookie`` / ``Proxy-Authorization`` headers when a
@@ -946,7 +959,8 @@ async def _safe_get_client(**client_kwargs: Any):
     belt-and-suspenders.
 
     Args:
-        **client_kwargs: Forwarded to ``aiohttp.ClientSession``.
+        **client_kwargs: Forwarded to ``aiohttp.ClientSession``. Override the
+            defaults above.
 
     Returns:
         A configured ``aiohttp.ClientSession``.
@@ -964,6 +978,16 @@ async def _safe_get_client(**client_kwargs: Any):
         _strip_cross_origin_headers(prev_url, target, params.headers)
 
     trace_config.on_request_redirect.append(on_redirect)
+
+    client_kwargs.setdefault(
+        "timeout",
+        aiohttp.ClientTimeout(
+            total=None,
+            connect=_CONNECT_TIMEOUT,
+            sock_connect=_SOCK_CONNECT_TIMEOUT,
+            sock_read=_SOCK_READ_TIMEOUT,
+        ),
+    )
     return aiohttp.ClientSession(trace_configs=[trace_config], **client_kwargs)
 
 
@@ -1802,6 +1826,9 @@ def download(
     Unlike the streaming :func:`~sleap_io.load_slp` path, this writes the bytes
     to a local file (streamed to disk for HTTP/cloud, buffered in memory for
     Drive) and returns the path.
+
+    For ``http``/``https`` URLs, a transfer has no overall time limit but fails if
+    the connection stalls.
 
     Args:
         url: The remote URL to download.

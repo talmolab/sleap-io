@@ -13,6 +13,7 @@ live-internet test is marked ``@pytest.mark.live``.
 import asyncio
 import builtins
 import os
+import threading
 import time
 import traceback
 import urllib.parse
@@ -21,6 +22,8 @@ from collections import namedtuple
 from pathlib import Path, PureWindowsPath
 
 import aiohttp
+import fsspec
+import fsspec.asyn
 import pytest
 from aiohttp.client_reqrep import ConnectionKey
 from fsspec.implementations.cached import (
@@ -33,6 +36,7 @@ from pytest_httpserver import HTTPServer
 from werkzeug.wrappers import Response
 from yarl import URL
 
+from sleap_io.io import _remote
 from sleap_io.io._gdrive import (
     _filename_from_disposition,
     _is_gdrive_url,
@@ -2921,3 +2925,68 @@ def test_download_gdrive_no_filename_dir_dest_raises(gdrive_uc_template, tmp_pat
 
     with pytest.raises(ValueError, match="determine a destination filename"):
         download("https://drive.google.com/uc?id=FILEID", tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# HTTP client: timeouts
+# ---------------------------------------------------------------------------
+
+
+def _chained_http_fs():
+    """Build the HTTP filesystem behind `simplecache::`/`filecache::` opens."""
+    return fsspec.filesystem("http", **_http_inner_options(None))
+
+
+@pytest.mark.parametrize(
+    "make_fs", [lambda: _build_fsspec_filesystem("https"), _chained_http_fs]
+)
+def test_http_client_has_no_total_timeout(make_fs):
+    """A transfer may take any time, but connecting and stalls are bounded."""
+    fs = make_fs()
+    timeout = fsspec.asyn.sync(fs.loop, fs.set_session).timeout
+
+    assert timeout.total is None
+    assert timeout.connect and timeout.sock_connect and timeout.sock_read
+
+
+def test_download_outlasts_the_stall_timeout_while_data_flows(
+    httpserver, tmp_path, monkeypatch
+):
+    """The stall timeout restarts with every piece of data received."""
+    monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.6)
+
+    def _trickle():
+        for _ in range(10):
+            time.sleep(0.1)
+            yield b"x" * 10
+
+    httpserver.expect_request("/slow.slp").respond_with_handler(
+        lambda request: Response(_trickle(), headers={"Content-Length": "100"})
+    )
+
+    start = time.monotonic()
+    path = download(httpserver.url_for("/slow.slp"), tmp_path, progress=False)
+
+    assert time.monotonic() - start > 0.6
+    assert path.read_bytes() == b"x" * 100
+
+
+def test_download_stalled_transfer_fails(httpserver, tmp_path, monkeypatch):
+    """A connection that goes silent partway fails and leaves nothing behind."""
+    monkeypatch.setattr(_remote, "_SOCK_READ_TIMEOUT", 0.3)
+    release = threading.Event()
+
+    def _stall():
+        yield b"x" * 10
+        release.wait(10)
+
+    httpserver.expect_request("/dead.slp").respond_with_handler(
+        lambda request: Response(_stall(), headers={"Content-Length": "100"})
+    )
+
+    try:
+        with pytest.raises(RemoteIOError, match="timeout"):
+            download(httpserver.url_for("/dead.slp"), tmp_path, progress=False)
+    finally:
+        release.set()
+    assert list(tmp_path.iterdir()) == []
