@@ -1738,12 +1738,13 @@ def test_video_tiff_format_survives(tmp_path):
     """An explicit TIFF layout is kept when the video is reopened or copied."""
     path = tmp_path / "stack.tif"
     iio.imwrite(path, np.zeros((6, 20, 32), dtype=np.uint8))
-    video = Video.from_filename(path.as_posix(), format="THW")
-    assert video.shape == (6, 20, 32, 1)
-    assert copy.deepcopy(video).shape == (6, 20, 32, 1)
+    assert Video.from_filename(path.as_posix()).shape == (6, 20, 32, 1)
+    video = Video.from_filename(path.as_posix(), format="HWT")
+    assert video.shape == (32, 6, 20, 1)
+    assert copy.deepcopy(video).shape == (32, 6, 20, 1)
     video.close()
     video.open()
-    assert video.shape == (6, 20, 32, 1)
+    assert video.shape == (32, 6, 20, 1)
 
 
 def _unpickled(cls, state: dict):

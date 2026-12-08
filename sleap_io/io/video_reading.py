@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import re
 import sys
 import threading
 import urllib.parse
@@ -3681,6 +3682,10 @@ class TiffVideo(VideoBackend):
     _cached_num_frames: int | None = attrs.field(
         default=None, init=False, repr=False, eq=False
     )
+    _cached_num_pages: int | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
+    _is_one_array: bool = attrs.field(default=False, init=False, repr=False, eq=False)
 
     @staticmethod
     def is_multipage(filename: str) -> bool:
@@ -3722,31 +3727,145 @@ class TiffVideo(VideoBackend):
             # Check if multi-page first
             is_multi = TiffVideo.is_multipage(filename)
 
-            if is_multi:
+            if is_multi and not TiffVideo._is_array_and_extras(filename):
                 return "multi_page", {"shape": shape}
 
-            # Single page cases
-            if img.ndim == 2:
-                # Rank-2: single channel image
-                return "single_frame", {"shape": shape}
-            elif img.ndim == 3:
-                # Rank-3: could be HWC (single frame) or THW/HWT (video)
-                return TiffVideo._detect_rank3_format(shape)
-            elif img.ndim == 4:
-                # Rank-4: video with channels
-                return TiffVideo._detect_rank4_format(shape)
-            else:
-                return "single_frame", {"shape": shape}
+            format_type, metadata = TiffVideo._detect_array_format(filename, shape)
+            if is_multi and format_type == "single_frame":
+                return "multi_page", {"shape": shape}
+            return format_type, metadata
 
         except Exception:
             return "single_frame", {"shape": None}
 
     @staticmethod
-    def _detect_rank3_format(shape: tuple) -> tuple[str, dict]:
+    def _is_array_and_extras(filename: str) -> bool:
+        """Check if a TIFF file is an array that tifffile saved, then unlike pages.
+
+        Args:
+            filename: Path to a TIFF file that holds several arrays or images.
+
+        Returns:
+            True if the page after the first array is not shaped like its pages (it may
+            be a thumbnail), so that it can't be another frame.
+        """
+        try:
+            with tifffile.TiffFile(filename) as tif:
+                first, series = tif.pages[0], tif.series[0]
+                if series.kind != "shaped":
+                    return False
+                after = tif.pages[series.size // first.size]
+                return (after.shape, after.dtype) != (first.shape, first.dtype)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _detect_array_format(filename: str, shape: tuple) -> tuple[str, dict]:
+        """Detect the format of the first array of a TIFF file.
+
+        Args:
+            filename: Path to the TIFF file.
+            shape: Shape of the array.
+
+        Returns:
+            Tuple of (format_type, metadata), as for `detect_format`.
+        """
+        ndim = len(shape)
+
+        # What the file says comes before what its shape suggests
+        layout = TiffVideo._detect_from_axes(filename) if ndim > 2 else None
+        if layout in ("single_frame", "multi_page"):
+            return layout, {"shape": shape}
+        elif layout is not None and len(layout) == ndim:
+            return f"rank{ndim}_video", {"shape": shape, "format": layout}
+
+        if ndim == 3:
+            # Rank-3: could be HWC (single frame) or THW/HWT (video)
+            page = TiffVideo._first_page_shape(filename)
+            return TiffVideo._detect_rank3_format(shape, page)
+        elif ndim == 4:
+            # Rank-4: video with channels
+            page = TiffVideo._first_page_shape(filename)
+            return TiffVideo._detect_rank4_format(shape, page)
+        else:
+            # Rank-2 is a single channel image
+            return "single_frame", {"shape": shape}
+
+    @staticmethod
+    def _detect_from_axes(filename: str) -> str | None:
+        """Detect the layout of a TIFF file that holds one array, from its axes.
+
+        sleap-io.js decides the same way, so that both read the same frames.
+
+        Args:
+            filename: Path to the TIFF file.
+
+        Returns:
+            "THW" or "THWC" for a stack of frames, "multi_page" for pages to be read one
+            by one (several axes make up the pages, or the only page is a color image
+            that `ImageVideo` may not read whole), "single_frame" for other images, or
+            None if the file does not say, which includes axes that tifffile guessed.
+        """
+        try:
+            with tifffile.TiffFile(filename) as tif:
+                page = tif.series[0].keyframe
+                kind, axes = tif.series[0].kind, tif.series[0].axes
+                if kind == "shaped":
+                    # Written by tifffile, maybe with axes
+                    axes = tif.shaped_metadata[0].get("axes") or ""
+        except Exception:
+            return None
+
+        match = re.fullmatch("([^QS]*)(S?)YX(S?)", axes.upper())
+        if match is None:
+            return None
+        pages, planes, samples = match.groups()
+        is_described = kind in ("imagej", "ome", "shaped")
+        if not is_described and not (
+            kind in ("generic", "uniform") and pages in ("", "I")
+        ):
+            return None
+        if pages == "":
+            # An image if its samples are colors, else they may be frames
+            is_color = page.photometric == tifffile.PHOTOMETRIC.RGB or (
+                planes and is_described
+            )
+            if not (is_color and page.samplesperpixel in (3, 4)):
+                return None
+            is_rgb = not planes and page.samplesperpixel == 3
+            return "single_frame" if is_rgb else "multi_page"
+        if planes:
+            return None
+        if len(pages) > 1 or (kind in ("imagej", "ome") and pages in "ZC"):
+            return "multi_page"
+        return "THWC" if samples else "THW"
+
+    @staticmethod
+    def _first_page_shape(filename: str) -> tuple[int, int, int] | None:
+        """Return the size of the first page of a TIFF file, from its tags.
+
+        Args:
+            filename: Path to the TIFF file.
+
+        Returns:
+            Tuple of (height, width, samples per pixel), or None if they can't be read.
+        """
+        try:
+            with tifffile.TiffFile(filename) as tif:
+                page = tif.series[0].keyframe
+                return page.imagelength, page.imagewidth, page.samplesperpixel
+        except Exception:
+            return None
+
+    @staticmethod
+    def _detect_rank3_format(
+        shape: tuple, page: tuple[int, int, int] | None = None
+    ) -> tuple[str, dict]:
         """Detect format for rank-3 TIFF files.
 
         Args:
             shape: Shape tuple (dim1, dim2, dim3)
+            page: Height, width and samples per pixel of the first page, if known.
 
         Returns:
             Tuple of (format_type, metadata)
@@ -3780,8 +3899,8 @@ class TiffVideo(VideoBackend):
                     "height": dim2,
                     "width": dim3,
                 }
-            else:
-                # Default to HWT format
+            elif page is not None and shape[:2] == page[:2]:
+                # One page that holds the frames as samples
                 return "rank3_video", {
                     "shape": shape,
                     "format": "HWT",
@@ -3789,21 +3908,34 @@ class TiffVideo(VideoBackend):
                     "width": dim2,
                     "n_frames": dim3,
                 }
+            else:
+                # Each page is a frame
+                return "rank3_video", {
+                    "shape": shape,
+                    "format": "THW",
+                    "n_frames": dim1,
+                    "height": dim2,
+                    "width": dim3,
+                }
 
     @staticmethod
-    def _detect_rank4_format(shape: tuple) -> tuple[str, dict]:
+    def _detect_rank4_format(
+        shape: tuple, page: tuple[int, int, int] | None = None
+    ) -> tuple[str, dict]:
         """Detect format for rank-4 TIFF files.
 
         Args:
             shape: Shape tuple (dim1, dim2, dim3, dim4)
+            page: Height, width and samples per pixel of the first page, if known.
 
         Returns:
             Tuple of (format_type, metadata)
         """
         dim1, dim2, dim3, dim4 = shape
 
-        # Check if first or last dimension is 1 or 3 (channels)
-        if dim1 in (1, 3):
+        # Check if first or last dimension is 1 or 3 (channels). A first dimension of 1
+        # or 3 counts frames instead if each page is a whole frame.
+        if dim1 in (1, 3) and shape[1:] != page:
             # CHWT format
             return "rank4_video", {
                 "shape": shape,
@@ -3846,11 +3978,58 @@ class TiffVideo(VideoBackend):
             else:
                 self.format = "multi_page"
 
+    def _num_pages(self) -> int:
+        """Return the number of pages shaped like the first, up to one that is not.
+
+        Returns 0 if tifffile can't read the file.
+        """
+        if self._cached_num_pages is None:
+            try:
+                with tifffile.TiffFile(self.filename) as tif:
+                    first = tif.pages[0]
+                    self._is_one_array = len(tif.series) == 1
+                    if self._is_one_array:
+                        # Not all of its pages may be listed
+                        num_pages = tif.series[0].size // first.size
+                    else:
+                        num_pages = 0
+                        for page in tif.pages:
+                            if (page.shape, page.dtype) != (first.shape, first.dtype):
+                                break
+                            num_pages += 1
+                self._cached_num_pages = num_pages
+            except Exception:
+                self._cached_num_pages = 0
+        return self._cached_num_pages
+
+    def _read_pages(self, page_inds: list) -> np.ndarray:
+        """Read pages as `(pages, height, width, channels)`."""
+        with tifffile.TiffFile(self.filename) as tif:
+            first = tif.pages[0]
+            if self._is_one_array:
+                pages = tif.series[0].asarray().reshape((-1, *first.shape))[page_inds]
+            else:
+                pages = np.stack([tif.pages[i].asarray() for i in page_inds])
+        if pages.ndim == 3:
+            return np.expand_dims(pages, axis=-1)
+        return np.moveaxis(pages, 1, -1) if first.axes.startswith("S") else pages
+
+    @property
+    def img_shape(self) -> tuple[int, int, int]:
+        """Shape of a single frame in the video, with the channels the frames have."""
+        test_img = self.read_test_frame()
+        height, width, channels = test_img.shape
+        if self.grayscale is None:
+            self.detect_grayscale(test_img)
+        return int(height), int(width), 1 if self.grayscale else int(channels)
+
     @property
     @_remote._redacting_errors()
     def num_frames(self) -> int:
         """Number of frames in the TIFF stack."""
-        if self.format == "multi_page":
+        if self.format == "multi_page" and self._num_pages() > 0:
+            return self._num_pages()
+        elif self.format == "multi_page":
             # Count frames by trying to read each one until we get an error
             frame_count = 0
             while True:
@@ -3888,32 +4067,7 @@ class TiffVideo(VideoBackend):
             This does not apply grayscale conversion. It is recommended to use the
             `get_frame` method of the `VideoBackend` class instead.
         """
-        if self.format == "multi_page":
-            img = iio.imread(self.filename, index=frame_idx)
-            if img.ndim == 2:
-                img = np.expand_dims(img, axis=-1)
-            return img
-        else:
-            # Read entire array for rank3/rank4 formats
-            img = iio.imread(self.filename)
-
-            if self.format == "THW":
-                # Extract frame from THW format
-                frame = img[frame_idx, :, :]
-                return np.expand_dims(frame, axis=-1)
-            elif self.format == "HWT":
-                # Extract frame from HWT format
-                frame = img[:, :, frame_idx]
-                return np.expand_dims(frame, axis=-1)
-            elif self.format == "THWC":
-                # Extract frame from THWC format
-                return img[frame_idx, :, :, :]
-            elif self.format == "CHWT":
-                # Extract frame from CHWT format
-                frame = img[:, :, :, frame_idx]
-                return np.moveaxis(frame, 0, -1)  # CHW -> HWC
-            else:
-                raise ValueError(f"Unknown format: {self.format}")
+        return self._read_frames([frame_idx])[0]
 
     def _read_frames(self, frame_inds: list) -> np.ndarray:
         """Read multiple frames from the TIFF stack.
@@ -3924,10 +4078,13 @@ class TiffVideo(VideoBackend):
         Returns:
             Frames as a numpy array of shape `(frames, height, width, channels)`.
         """
-        if self.format == "multi_page":
+        if self.format == "multi_page" and self._num_pages() > 0:
+            return self._read_pages(frame_inds)
+        elif self.format == "multi_page":
             imgs = []
             for idx in frame_inds:
-                imgs.append(self._read_frame(idx))
+                img = iio.imread(self.filename, index=idx)
+                imgs.append(np.expand_dims(img, axis=-1) if img.ndim == 2 else img)
             return np.stack(imgs, axis=0)
         else:
             # For rank3/rank4, read all at once and extract

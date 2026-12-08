@@ -16,6 +16,7 @@ import h5py
 import imageio.v3 as iio
 import numpy as np
 import pytest
+import tifffile
 from numpy.testing import assert_equal
 from PIL import Image
 from pytest_httpserver import HTTPServer
@@ -1169,13 +1170,24 @@ def test_tiff_rank3_format_detection():
     assert metadata["width"] == 128
     assert metadata["n_frames"] == 10
 
-    # Test HWT format (non-square)
-    format_type, metadata = TiffVideo._detect_rank3_format((480, 640, 10))
+    # Test HWT format (non-square), one page with the frames as samples
+    format_type, metadata = TiffVideo._detect_rank3_format(
+        (480, 640, 10), page=(480, 640, 10)
+    )
     assert format_type == "rank3_video"
     assert metadata["format"] == "HWT"
     assert metadata["height"] == 480
     assert metadata["width"] == 640
     assert metadata["n_frames"] == 10
+
+    # Test THW format (non-square), without page tags and with ones that don't fit
+    for page in (None, (7, 9, 1)):
+        format_type, metadata = TiffVideo._detect_rank3_format((10, 480, 640), page)
+        assert format_type == "rank3_video"
+        assert metadata["format"] == "THW"
+        assert metadata["n_frames"] == 10
+        assert metadata["height"] == 480
+        assert metadata["width"] == 640
 
 
 def test_tiff_rank4_format_detection():
@@ -4305,20 +4317,294 @@ def test_read_batch_into_out_of_range(request, fixture_name, plugin, bad, crop):
         backend.close()
 
 
+@pytest.mark.parametrize(
+    "shape, options, expected_format, expected_shape",
+    [
+        ((5, 32, 48), {}, "THW", (5, 32, 48, 1)),
+        (  # One page, of 3 planes.
+            (3, 32, 48),
+            {"planarconfig": "separate", "photometric": "rgb"},
+            "THW",
+            (3, 32, 48, 1),
+        ),
+        (
+            (32, 48, 5),
+            {"planarconfig": "contig", "photometric": "minisblack"},
+            "HWT",
+            (5, 32, 48, 1),
+        ),
+        ((64, 64, 10), {}, "HWT", (10, 64, 64, 1)),
+        ((10, 64, 64), {}, "THW", (10, 64, 64, 1)),
+        ((5, 32, 48, 3), {"photometric": "rgb"}, "THWC", (5, 32, 48, 3)),
+        ((3, 32, 48, 3), {"photometric": "rgb"}, "THWC", (3, 32, 48, 3)),
+        ((1, 32, 48, 3), {"photometric": "rgb"}, "THWC", (1, 32, 48, 3)),
+        ((3, 32, 48, 10), {}, "CHWT", (10, 32, 48, 3)),
+    ],
+)
+def test_tiff_detected_layout(
+    tmp_path, shape, options, expected_format, expected_shape
+):
+    """The layout of a stack without axes metadata is detected."""
+    stack = np.random.default_rng(0).integers(0, 255, shape, dtype=np.uint8)
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, stack, **options)
+
+    backend = VideoBackend.from_filename(path, grayscale=expected_shape[-1] == 1)
+
+    assert type(backend) is TiffVideo
+    assert backend.format == expected_format
+    assert backend.shape == expected_shape
+    last = expected_shape[0] - 1
+    expected = {
+        "THW": lambda: stack[last, :, :, None],
+        "HWT": lambda: stack[:, :, last, None],
+        "THWC": lambda: stack[last],
+        "CHWT": lambda: np.moveaxis(stack[..., last], 0, -1),
+    }[expected_format]()
+    np.testing.assert_array_equal(backend.get_frame(last), expected)
+
+
+@pytest.mark.parametrize(
+    "shape, options, expected_format",
+    [
+        ((3, 6, 8, 3), {"photometric": "rgb"}, "THWC"),
+        ((1, 6, 8, 3), {"photometric": "rgb"}, "THWC"),
+        ((3, 6, 8, 4), {"photometric": "rgb"}, "THWC"),
+        ((3, 6, 8, 1), {}, "THWC"),
+        (
+            (3, 6, 8, 5),
+            {"photometric": "minisblack", "planarconfig": "contig"},
+            "THWC",
+        ),
+        ((3, 6, 8, 7), {}, "CHWT"),  # Pages of 8x7.
+    ],
+)
+def test_tiff_detected_layout_one_or_three_first(
+    tmp_path, shape, options, expected_format
+):
+    """One or three come first as frames only if each page is a whole frame.
+
+    sleap-io.js is tested with the same cases, so that both read the same frames.
+    """
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, np.zeros(shape, dtype=np.uint8), **options)
+    assert VideoBackend.from_filename(path).format == expected_format
+
+
+def test_tiff_detected_layout_as_many_frames_as_rows(tmp_path):
+    """A stack with as many frames as rows can't be told from one of square frames."""
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, np.zeros((6, 6, 8), dtype=np.uint8))
+    assert VideoBackend.from_filename(path).shape == (8, 6, 6, 1)
+    assert VideoBackend.from_filename(path, format="THW").shape == (6, 6, 8, 1)
+
+
+@pytest.mark.parametrize(
+    "shape, axes, kinds, expected_format",
+    [
+        ((6, 6, 8), "TYX", ("imagej", "ome", "shaped"), "THW"),
+        ((6, 6, 6), "TYX", ("imagej", "ome", "shaped"), "THW"),
+        ((3, 6, 8, 3), "TYXS", ("imagej", "ome", "shaped"), "THWC"),
+        ((6, 6, 8), "ZYX", ("shaped",), "THW"),
+        # One frame per page, whatever the axes before the last two.
+        ((6, 6, 8), "ZYX", ("imagej", "ome"), "multi_page"),
+        ((3, 6, 8), "CYX", ("imagej", "ome"), "multi_page"),
+        ((5, 3, 6, 8), "TCYX", ("imagej", "ome"), "multi_page"),
+        ((2, 3, 2, 6, 8), "TZCYX", ("imagej", "ome"), "multi_page"),
+        # Axes that tifffile does not know.
+        ((6, 6, 8), "QYX", ("shaped",), "HWT"),
+    ],
+)
+def test_tiff_layout_from_axes(tmp_path, shape, axes, kinds, expected_format):
+    """The axes in a file come before what its shape suggests.
+
+    sleap-io.js is tested with the same kinds of files.
+    """
+    stack = np.random.default_rng(0).integers(0, 255, shape, dtype=np.uint8)
+    frames = stack if axes.endswith("S") else stack[..., None]
+    if expected_format == "HWT":
+        frames = np.moveaxis(stack, -1, 0)[..., None]
+    frames = frames.reshape((-1, *frames.shape[-3:]))
+    for kind in kinds:
+        path = (tmp_path / f"{kind}.tif").as_posix()
+        options = {} if kind == "shaped" else {kind: True}
+        if axes.endswith("S"):
+            options["photometric"] = "rgb"
+        tifffile.imwrite(path, stack, metadata={"axes": axes}, **options)
+
+        backend = VideoBackend.from_filename(path, grayscale=not axes.endswith("S"))
+
+        assert backend.format == expected_format
+        assert backend.shape == frames.shape
+        np.testing.assert_array_equal(backend.get_frames(range(len(frames))), frames)
+        last = len(frames) - 1
+        np.testing.assert_array_equal(backend.get_frame(last), frames[last])
+
+
+def test_tiff_layout_without_metadata(tmp_path):
+    """Each page of a file that says nothing about its layout is a frame."""
+    stack = np.arange(6 * 6 * 8, dtype=np.uint16).astype(np.uint8).reshape(6, 6, 8)
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, stack, metadata=None)
+    backend = VideoBackend.from_filename(path, grayscale=True)
+    assert backend.format == "THW"
+    np.testing.assert_array_equal(backend.get_frames(range(6))[..., 0], stack)
+
+
+def test_tiff_image_and_thumbnail(tmp_path):
+    """An image and a smaller one are one frame."""
+    image = np.arange(32 * 48, dtype=np.uint16).reshape(32, 48)
+    path = (tmp_path / "image.tif").as_posix()
+    with tifffile.TiffWriter(path) as tif:
+        tif.write(image)
+        tif.write(image[::4, ::4])
+    backend = VideoBackend.from_filename(path)
+    assert backend.format == "multi_page"
+    assert backend.shape == (1, 32, 48, 1)
+    np.testing.assert_array_equal(backend.get_frame(0)[..., 0], image)
+
+
+def test_tiff_multi_page_of_one_array(tmp_path):
+    """`multi_page` reads the pages of an array, also of one with color planes."""
+    stack = np.random.default_rng(0).integers(0, 255, (3, 6, 8), dtype=np.uint8)
+    path = (tmp_path / "planes.tif").as_posix()
+    tifffile.imwrite(path, stack, photometric="rgb", planarconfig="separate")
+    backend = VideoBackend.from_filename(path, format="multi_page")
+    assert backend.shape == (1, 6, 8, 3)
+    np.testing.assert_array_equal(backend.get_frame(0), np.moveaxis(stack, 0, -1))
+    with pytest.raises(IndexError):
+        backend.get_frame(1)
+
+
+@pytest.mark.parametrize(
+    "shape, expected_format",
+    [((5, 6, 8, 4), "THWC"), ((3, 6, 8, 5), "THWC"), ((4, 6, 8, 5), "CHWT")],
+)
+def test_tiff_shape_counts_all_channels(tmp_path, shape, expected_format):
+    """The shape has as many channels as the frames, which have all of them."""
+    stack = np.random.default_rng(0).integers(0, 255, shape, dtype=np.uint8)
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, stack, photometric="minisblack", planarconfig="contig")
+    backend = VideoBackend.from_filename(path, format=expected_format)
+    if expected_format == "CHWT":
+        stack = np.moveaxis(stack, (3, 0), (0, 3))
+    assert backend.shape == stack.shape
+    np.testing.assert_array_equal(backend.get_frames(range(len(stack))), stack)
+    np.testing.assert_array_equal(backend.get_frame(1), stack[1])
+    assert VideoBackend.from_filename(path, grayscale=True).shape[-1] == 1
+
+
+@pytest.mark.parametrize(
+    "shape, options",
+    [
+        # RGB and RGBA pages that say nothing else.
+        ((6, 8, 3), {"photometric": "rgb", "metadata": None}),
+        ((6, 8, 4), {"photometric": "rgb", "metadata": None}),
+        (
+            (3, 6, 8),
+            {"photometric": "rgb", "planarconfig": "separate", "metadata": None},
+        ),
+        # Samples first.
+        (
+            (3, 6, 8),
+            {
+                "photometric": "minisblack",
+                "planarconfig": "separate",
+                "metadata": {"axes": "SYX"},
+            },
+        ),
+        ((6, 8, 4), {"photometric": "rgb", "metadata": {"axes": "YXS"}}),
+    ],
+)
+def test_tiff_color_image(tmp_path, shape, options):
+    """A page of colors is one frame with all of its channels."""
+    image = np.random.default_rng(0).integers(0, 255, shape, dtype=np.uint8)
+    path = (tmp_path / "image.tif").as_posix()
+    tifffile.imwrite(path, image, **options)
+    if options.get("planarconfig") == "separate":
+        image = np.moveaxis(image, 0, -1)
+    backend = VideoBackend.from_filename(path)
+    assert backend.shape == (1, *image.shape)
+    np.testing.assert_array_equal(backend.get_frame(0), image)
+
+
+@pytest.mark.parametrize(
+    "shape, options, expected_format",
+    [
+        ((6, 8, 4), {"planarconfig": "contig", "metadata": None}, "HWT"),
+        ((6, 8, 5), {"planarconfig": "contig", "metadata": {"axes": "YXS"}}, "HWT"),
+        ((6, 8, 4), {"planarconfig": "contig", "metadata": {"axes": "YXS"}}, "HWT"),
+        ((4, 6, 8), {"planarconfig": "separate", "metadata": None}, "THW"),
+        ((2, 6, 8), {"planarconfig": "separate", "metadata": {"axes": "SYX"}}, "THW"),
+        ((5, 6, 8), {"planarconfig": "separate", "metadata": {"axes": "SYX"}}, "THW"),
+        ((3, 6, 8), {"planarconfig": "separate", "metadata": {"axes": "CYX"}}, "THW"),
+    ],
+)
+def test_tiff_samples_that_are_not_colors(tmp_path, shape, options, expected_format):
+    """Samples of a page that are not colors are frames."""
+    stack = np.random.default_rng(0).integers(0, 255, shape, dtype=np.uint8)
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, stack, photometric="minisblack", **options)
+    backend = VideoBackend.from_filename(path, grayscale=True)
+    assert backend.format == expected_format
+    if expected_format == "HWT":
+        stack = np.moveaxis(stack, -1, 0)
+    assert backend.shape == (*stack.shape, 1)
+    np.testing.assert_array_equal(backend.get_frame(1)[..., 0], stack[1])
+
+
+@pytest.mark.parametrize(
+    "options, expected_format",
+    [
+        # An array of 3 pages, and of one page of 3 planes.
+        ({"photometric": "minisblack"}, "THW"),
+        ({"photometric": "minisblack", "planarconfig": "separate"}, "THW"),
+        ({"photometric": "rgb", "planarconfig": "separate"}, "THW"),
+        # Separate pages.
+        ({"metadata": None}, "multi_page"),
+    ],
+)
+def test_tiff_pages_of_other_sizes(tmp_path, options, expected_format):
+    """Pages after the first that is shaped differently are not frames."""
+    stack = np.random.default_rng(0).integers(0, 255, (3, 32, 48), dtype=np.uint8)
+    path = (tmp_path / "stack.tif").as_posix()
+    with tifffile.TiffWriter(path) as tif:
+        for array in [stack] if expected_format == "THW" else stack:
+            tif.write(array, **options)
+        tif.write(np.zeros((16, 16), dtype=np.uint8))
+    backend = VideoBackend.from_filename(path, grayscale=True)
+    assert backend.format == expected_format
+    assert backend.shape == (3, 32, 48, 1)
+    np.testing.assert_array_equal(backend.get_frames(range(3))[..., 0], stack)
+    np.testing.assert_array_equal(backend.get_frame(2)[..., 0], stack[2])
+    with pytest.raises(IndexError):
+        backend.get_frame(3)
+
+
+def test_tiff_detected_layout_single_frame(tmp_path):
+    """A single RGB page is an image, not a stack."""
+    path = (tmp_path / "image.tif").as_posix()
+    tifffile.imwrite(path, np.zeros((32, 48, 3), dtype=np.uint8), photometric="rgb")
+    backend = VideoBackend.from_filename(path)
+    assert type(backend) is ImageVideo
+    assert backend.shape[:3] == (1, 32, 48)
+
+
 def test_tiff_explicit_format(tmp_path):
     """An explicit `format` is used in place of the one guessed from the shape."""
     n, h, w = 6, 20, 32
     stack = np.random.default_rng(0).integers(0, 255, (n, h, w), dtype=np.uint8)
     path = (tmp_path / "stack.tif").as_posix()
     iio.imwrite(path, stack)
-    # A stack of frames that are not square is taken for (H, W, T) by default.
-    assert VideoBackend.from_filename(path).format == "HWT"
+    assert VideoBackend.from_filename(path).format == "THW"
 
-    backend = VideoBackend.from_filename(path, format="THW", grayscale=True)
+    backend = VideoBackend.from_filename(path, format="HWT", grayscale=True)
     assert type(backend) is TiffVideo
-    assert backend.format == "THW"
-    assert backend.shape == (n, h, w, 1)
-    np.testing.assert_array_equal(backend.get_frames(range(n))[..., 0], stack)
+    assert backend.format == "HWT"
+    assert backend.shape == (w, n, h, 1)
+    np.testing.assert_array_equal(
+        backend.get_frames(range(w))[..., 0], np.moveaxis(stack, -1, 0)
+    )
 
     # A layout that does not fit the file, and one that does not exist.
     with pytest.raises(ValueError, match="cannot be read with format THWC"):
