@@ -4371,12 +4371,12 @@ def test_tiff_detected_layout(
         ((1, 6, 8, 3), {"photometric": "rgb"}, "THWC"),
         ((3, 6, 8, 4), {"photometric": "rgb"}, "THWC"),
         ((3, 6, 8, 1), {}, "THWC"),
-        ((3, 6, 8, 7), {}, "CHWT"),  # Pages of 8x7.
         (
             (3, 6, 8, 5),
             {"photometric": "minisblack", "planarconfig": "contig"},
-            "CHWT",
+            "THWC",
         ),
+        ((3, 6, 8, 7), {}, "CHWT"),  # Pages of 8x7.
     ],
 )
 def test_tiff_detected_layout_one_or_three_first(
@@ -4391,13 +4391,92 @@ def test_tiff_detected_layout_one_or_three_first(
     assert VideoBackend.from_filename(path).format == expected_format
 
 
-@pytest.mark.parametrize("options", [{}, {"metadata": {"axes": "TYX"}}])
-def test_tiff_detected_layout_as_many_frames_as_rows(tmp_path, options):
+def test_tiff_detected_layout_as_many_frames_as_rows(tmp_path):
     """A stack with as many frames as rows can't be told from one of square frames."""
     path = (tmp_path / "stack.tif").as_posix()
-    tifffile.imwrite(path, np.zeros((6, 6, 8), dtype=np.uint8), **options)
+    tifffile.imwrite(path, np.zeros((6, 6, 8), dtype=np.uint8))
     assert VideoBackend.from_filename(path).shape == (8, 6, 6, 1)
     assert VideoBackend.from_filename(path, format="THW").shape == (6, 6, 8, 1)
+
+
+@pytest.mark.parametrize(
+    "shape, axes, kinds, expected_format",
+    [
+        ((6, 6, 8), "TYX", ("imagej", "ome", "shaped"), "THW"),
+        ((6, 6, 6), "TYX", ("imagej", "ome", "shaped"), "THW"),
+        ((3, 6, 8, 3), "TYXS", ("imagej", "ome", "shaped"), "THWC"),
+        ((6, 6, 8), "ZYX", ("shaped",), "THW"),
+        # One frame per page, whatever the axes before the last two.
+        ((6, 6, 8), "ZYX", ("imagej", "ome"), "multi_page"),
+        ((3, 6, 8), "CYX", ("imagej", "ome"), "multi_page"),
+        ((5, 3, 6, 8), "TCYX", ("imagej", "ome"), "multi_page"),
+        ((2, 3, 2, 6, 8), "TZCYX", ("imagej", "ome"), "multi_page"),
+        # Axes that tifffile does not know.
+        ((6, 6, 8), "QYX", ("shaped",), "HWT"),
+    ],
+)
+def test_tiff_layout_from_axes(tmp_path, shape, axes, kinds, expected_format):
+    """The axes in a file come before what its shape suggests.
+
+    sleap-io.js is tested with the same kinds of files.
+    """
+    stack = np.random.default_rng(0).integers(0, 255, shape, dtype=np.uint8)
+    frames = stack if axes.endswith("S") else stack[..., None]
+    if expected_format == "HWT":
+        frames = np.moveaxis(stack, -1, 0)[..., None]
+    frames = frames.reshape((-1, *frames.shape[-3:]))
+    for kind in kinds:
+        path = (tmp_path / f"{kind}.tif").as_posix()
+        options = {} if kind == "shaped" else {kind: True}
+        if axes.endswith("S"):
+            options["photometric"] = "rgb"
+        tifffile.imwrite(path, stack, metadata={"axes": axes}, **options)
+
+        backend = VideoBackend.from_filename(path, grayscale=not axes.endswith("S"))
+
+        assert backend.format == expected_format
+        assert backend.shape == frames.shape
+        np.testing.assert_array_equal(backend.get_frames(range(len(frames))), frames)
+        last = len(frames) - 1
+        np.testing.assert_array_equal(backend.get_frame(last), frames[last])
+
+
+def test_tiff_layout_without_metadata(tmp_path):
+    """Each page of a file that says nothing about its layout is a frame."""
+    stack = np.arange(6 * 6 * 8, dtype=np.uint16).astype(np.uint8).reshape(6, 6, 8)
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, stack, metadata=None)
+    backend = VideoBackend.from_filename(path, grayscale=True)
+    assert backend.format == "THW"
+    np.testing.assert_array_equal(backend.get_frames(range(6))[..., 0], stack)
+
+    # Nor is a single page with axes but no frames a stack.
+    path = (tmp_path / "image.tif").as_posix()
+    tifffile.imwrite(path, stack.reshape(6, 6, 8)[..., :4], metadata={"axes": "YXS"})
+    assert type(VideoBackend.from_filename(path)) is ImageVideo
+
+
+def test_tiff_multi_page_of_one_array(tmp_path):
+    """`multi_page` reads the pages of an array, also of one with color planes."""
+    stack = np.random.default_rng(0).integers(0, 255, (3, 6, 8), dtype=np.uint8)
+    path = (tmp_path / "planes.tif").as_posix()
+    tifffile.imwrite(path, stack, photometric="rgb", planarconfig="separate")
+    backend = VideoBackend.from_filename(path, format="multi_page")
+    assert backend.shape == (1, 6, 8, 3)
+    np.testing.assert_array_equal(backend.get_frame(0), np.moveaxis(stack, 0, -1))
+    with pytest.raises(IndexError):
+        backend.get_frame(1)
+
+
+def test_tiff_alpha_is_dropped(tmp_path):
+    """Frames of an RGBA stack have the channels that its shape says."""
+    stack = np.random.default_rng(0).integers(0, 255, (5, 6, 8, 4), dtype=np.uint8)
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, stack, photometric="rgb")
+    backend = VideoBackend.from_filename(path)
+    assert backend.shape == (5, 6, 8, 3)
+    np.testing.assert_array_equal(backend.get_frames([0, 4]), stack[[0, 4], ..., :3])
+    np.testing.assert_array_equal(backend.get_frame(2), stack[2, ..., :3])
 
 
 def test_tiff_detected_layout_single_frame(tmp_path):
