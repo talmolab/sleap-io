@@ -232,11 +232,17 @@ Frames are identical to the ones PyAV reads, in grayscale and in color, for code
 
 ### TIFF stacks
 
-A TIFF file can hold a whole stack of frames, in one of several layouts. sleap-io works the layout out from the shape of the stack and the size of its first page. A stack with one frame per page, which is what most software saves, is read that way unless it has as many frames as rows or its frames are 1 or 3 pixels wide. If the frames look wrong, pass the layout as `format`:
+A TIFF file can hold a whole stack of frames, in one of several layouts. sleap-io works the layout out from the shape of the stack and the size of its first page. If the frames look wrong, pass the layout as `format`:
 
 ```python
 video = sio.load_video("stack.tif", format="THW")
 ```
+
+These stacks need it, since axes metadata in the file is not used:
+
+- **As many frames as rows.** 480 frames of 480x640 are read as `"HWT"`, like square frames. Pass `format="THW"`.
+- **Saved from a `(height, width, frames)` array** with the defaults of `tifffile.imwrite` or imageio, which write one row per page. Unless the frames are square, the rows are read as frames. Pass `format="HWT"`.
+- **A color image saved as `(3, height, width)`.** It is read as three grayscale frames, as `tifffile` saves three grayscale frames the same way. Save it as `(height, width, 3)` instead.
 
 | `format` | Layout of the stack |
 |---|---|
