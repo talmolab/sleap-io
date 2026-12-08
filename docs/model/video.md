@@ -82,7 +82,7 @@ for start in range(0, n, 32):
     ...  # Use `batch` before the next call overwrites it
 ```
 
-The buffer needs at least as many rows as there are frame indices, and the height, width and channels of the video. The returned array is a view of the first `len(frame_inds)` rows. Media videos read with PyAV or OpenCV are decoded straight into the buffer; other backends read the frames first and copy them in. PyAV (`plugin="pyav"`) is the fastest for this.
+The buffer needs at least as many rows as there are frame indices, and the height, width and channels of the video. Its dtype must be able to hold every value of the frames' dtype, or a `TypeError` is raised: 8-bit frames can be read into a `float32` buffer, but 16-bit frames can't be read into a `uint8` one. The returned array is a view of the first `len(frame_inds)` rows. Media videos read with PyAV or OpenCV are decoded straight into the buffer; other backends read the frames first and copy them in. PyAV (`plugin="pyav"`) is the fastest for this.
 
 ### Reduced-size reads
 

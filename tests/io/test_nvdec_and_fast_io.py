@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import h5py
 import imageio.v3 as iio
 import numpy as np
 import pytest
@@ -505,6 +506,96 @@ def test_read_batch_into_ffmpeg_wrong_frame_size(tmp_path):
             backend.read_batch_into([0, 1], np.empty((2, 50, 70, 3), dtype=np.uint8))
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("plugin", ["pyav", "opencv", "FFMPEG"])
+@pytest.mark.parametrize("grayscale", [True, False, None])
+def test_read_batch_into_media_dtypes(tmp_path, plugin, grayscale):
+    """Media frames fill a wider buffer exactly and are refused by a lossy one."""
+    pytest.importorskip("av")
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_dtypes.mp4", n_frames=6, h=48, w=64, color=grayscale is False
+    )
+    c = 3 if grayscale is False else 1
+    inds = [0, 1, 4]
+
+    for dtype in (np.int8, bool):
+        backend = MediaVideo(clip.as_posix(), plugin=plugin, grayscale=grayscale)
+        try:
+            out = np.ones((3, 48, 64, c), dtype=dtype)
+            with pytest.raises(TypeError, match=f"{out.dtype} cannot hold .* uint8"):
+                backend.read_batch_into(inds, out)
+            assert (out == 1).all()
+        finally:
+            backend.close()
+
+    for dtype in (np.uint16, np.int16, np.float32):
+        backend = MediaVideo(clip.as_posix(), plugin=plugin, grayscale=grayscale)
+        try:
+            out = np.empty((3, 48, 64, c), dtype=dtype)
+            got = backend.read_batch_into(inds, out)
+            ref = backend.read_batch(inds)
+            assert ref.dtype == np.uint8 and ref.max() > 127
+            np.testing.assert_array_equal(got, ref)
+        finally:
+            backend.close()
+
+
+def test_read_batch_into_pyav_reader_dtypes(tmp_path):
+    """The PyAV reader refuses a lossy buffer, whatever pixel format it decodes to."""
+    pytest.importorskip("av")
+    clip = _make_synthetic_mp4(
+        tmp_path / "synth_gray10.mp4", n_frames=4, h=48, w=64, pix_fmt="yuv420p10le"
+    )
+    backend = MediaVideo(clip.as_posix(), plugin="pyav", grayscale=True)
+    with backend._imopen() as reader:
+        out = np.ones((2, 48, 64, 1), dtype=np.int8)
+        with pytest.raises(TypeError, match="int8 cannot hold .* uint8"):
+            reader.read_batch_into([0, 1], out, format="gray")
+        assert (out == 1).all()
+
+        out = np.ones((2, 48, 64), dtype=np.uint8)
+        with pytest.raises(TypeError, match="uint8 cannot hold .* uint16"):
+            reader.read_batch_into([0, 1], out, format="gray16le")
+        assert (out == 1).all()
+
+        wide = np.ones((2, 48, 64), dtype=np.uint16)
+        reader.read_batch_into([0, 1], wide, format="gray16le")
+        ref = reader.read(index=1, format="gray16le")
+        assert ref.max() > 255
+        np.testing.assert_array_equal(wide[1], ref)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.int16])
+def test_read_batch_into_16bit_frames_lossy_buffer(tmp_path, dtype):
+    """16-bit frames are refused by a buffer that can't hold them."""
+    path = (tmp_path / "frames16.h5").as_posix()
+    frames = np.arange(3 * 8 * 10, dtype=np.uint16).reshape(3, 8, 10, 1) * 250
+    with h5py.File(path, "w") as f:
+        f["frames"] = frames
+    video = sio.load_video(path, dataset="frames")
+    out = np.full((3, 8, 10, 1), 7, dtype=dtype)
+    with pytest.raises(TypeError, match=f"{out.dtype} cannot hold .* uint16"):
+        video.read_batch_into([0, 2], out)
+    assert (out == 7).all()
+
+
+@pytest.mark.parametrize("frame_dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32])
+def test_read_batch_into_lossless_buffer(tmp_path, frame_dtype, dtype):
+    """Frames are read exactly into a buffer of the same or a wider dtype."""
+    path = (tmp_path / "frames.h5").as_posix()
+    frames = np.arange(3 * 8 * 10).reshape(3, 8, 10, 1) * 250
+    frames = frames.astype(frame_dtype)
+    with h5py.File(path, "w") as f:
+        f["frames"] = frames
+    video = sio.load_video(path, dataset="frames")
+    out = np.empty((3, 8, 10, 1), dtype=dtype)
+    got = video.read_batch_into([0, 1, 2], out)
+    assert got.dtype == dtype
+    np.testing.assert_array_equal(got, frames)
 
 
 def test_read_batch_into_generic_backend(centered_pair_frame_paths):

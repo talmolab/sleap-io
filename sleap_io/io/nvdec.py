@@ -982,6 +982,8 @@ class NVDECVideoReader:
         Returns a zero-copy view ``out[:len(frame_inds)]``.
 
         Raises:
+            ValueError: If ``out`` has the wrong shape, or a dtype other than
+                ``uint8``, before anything is written to ``out``.
             IndexError: If any index is negative or past the last frame, before
                 anything is written to ``out``. When the container stores no frame
                 count (MKV), an index past the end is only found when it is read.

@@ -339,6 +339,7 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                 return
 
             arr = self._unpack_frame(frame, format=format)
+            _check_out_dtype(arr.dtype, dst)
             np.copyto(dst, arr)
 
         def read_batch_into(
@@ -355,11 +356,18 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             Eliminates per-batch and per-frame allocations (preventing 4 KB mmap
             page-fault stalls under ``NUMPY_MADVISE_HUGEPAGE=0``) and bypasses
             per-frame imageio dispatch overhead on sequential reads.
+
+            Raises:
+                TypeError: If the dtype of ``out`` cannot hold every value of the
+                    frames' dtype, before anything is written to ``out``.
             """
             inds = [int(i) for i in frame_inds]
             n = len(inds)
             if n == 0:
                 return out[:0]
+            if format in ("gray", "gray8", "rgb24"):
+                # Other formats are checked once a frame is decoded.
+                _check_out_dtype(np.uint8, out)
 
             if thread_type is not None:
                 stream = self._video_stream
@@ -977,6 +985,23 @@ def _to_single_channel(arr: np.ndarray) -> np.ndarray:
             n, h, w, c = arr.shape
             return cv2.extractChannel(arr.reshape(n * h, w, c), 0).reshape(n, h, w, 1)
     return np.ascontiguousarray(arr[..., 0:1])
+
+
+def _check_out_dtype(frame_dtype: np.dtype, out: np.ndarray) -> None:
+    """Raise if frames of `frame_dtype` cannot be copied into `out` without loss.
+
+    Args:
+        frame_dtype: The dtype of the frames.
+        out: The array that the frames are to be copied into.
+
+    Raises:
+        TypeError: If the dtype of `out` cannot hold every value of `frame_dtype`.
+    """
+    if not np.can_cast(frame_dtype, out.dtype, casting="safe"):
+        raise TypeError(
+            f"out dtype {out.dtype} cannot hold frames of dtype "
+            f"{np.dtype(frame_dtype)} without loss."
+        )
 
 
 def _opencv_bgr_to_rgb(img: np.ndarray) -> np.ndarray:
@@ -1608,6 +1633,9 @@ class VideoBackend:
         Raises:
             IndexError: If any index is negative or not a frame of the video, before
                 anything is written to ``out``.
+            TypeError: If the dtype of ``out`` cannot hold every value of the frames'
+                dtype (such as 16-bit frames and a ``uint8`` array), before anything
+                is written to ``out``.
         """
         inds = list(frame_inds)
         n = len(inds)
@@ -1630,6 +1658,7 @@ class VideoBackend:
                 f"out frame shape {out.shape[1:]} does not match "
                 f"video shape {imgs.shape[1:]}."
             )
+        _check_out_dtype(imgs.dtype, out)
         np.copyto(out[:n], imgs)
         return out[:n]
 
@@ -2283,6 +2312,8 @@ class MediaVideo(VideoBackend):
                 estimate (MKV without `frame_timestamps="scan"`), an index past the
                 end is only found when it is read, after earlier frames were
                 written, and OpenCV may return another frame for it.
+            TypeError: If the dtype of ``out`` cannot hold every ``uint8`` value (such
+                as ``int8``), before anything is written to ``out``.
         """
         inds = list(frame_inds)
         n = len(inds)
@@ -2298,6 +2329,8 @@ class MediaVideo(VideoBackend):
         if n == 0:
             return out[:0]
         self._check_frame_inds(inds)
+        # Every plugin decodes to uint8.
+        _check_out_dtype(np.uint8, out)
 
         # Auto-detect grayscale on first call without losing sequential position.
         start_k = 0
