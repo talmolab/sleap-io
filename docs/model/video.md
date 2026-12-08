@@ -198,12 +198,23 @@ When PyAV is installed, the `opencv` and `pyav` plugins and [`NVDECVideoReader`]
 video = sio.load_video("recording.mkv", frame_timestamps="scan")
 ```
 
-The timestamps are checked against what FFmpeg reads at the start, middle and end of the video, and not used if they differ. They are cached per file for the rest of the session and kept when a video is pickled. AVI files (which store no timestamps) and videos opened from a URL are never read this way. The option is not saved with labels files.
+Without the option, the process-wide default applies. To change it for every video opened afterwards:
+
+```python
+from sleap_io.io.video_reading import set_default_frame_timestamps
+
+set_default_frame_timestamps("off")   # find frames by frame rate, as before 0.10.0a2
+set_default_frame_timestamps(None)    # back to "auto"
+```
+
+A choice made for one video (here, with `video.open(frame_timestamps=...)`, or by setting `video.frame_timestamps`) wins over the default and is kept when the video is reopened, copied or pickled, or its plugin changes. The option is not saved with labels files, so videos loaded from one start with the default.
+
+The timestamps are checked against what FFmpeg reads at the start, middle and end of the video, and not used if they differ or the index cannot be read; frames are then found from the frame rate. They are cached per file for the rest of the session and kept when a video is pickled. AVI files (which store no timestamps) and videos opened from a URL are never read this way.
 
 Videos cut without re-encoding (`ffmpeg -ss ... -c copy`) and videos that start with frames no decoder can decode (a stream cut at an open-GOP keyframe) are handled: those frames are not counted, as reading the video in order skips them too.
 
 !!! note
-    The `FFMPEG` plugin reads variable frame rate video at a constant frame rate, repeating or dropping frames, so its frames and frame count differ from the other plugins for these videos. Without PyAV installed, the `opencv` plugin seeks by frame rate as before.
+    The `FFMPEG` plugin reads variable frame rate video at a constant frame rate, repeating or dropping frames, so its frames and frame count differ from the other plugins for these videos. Without PyAV installed, the `opencv` plugin seeks by frame rate as before, so **the same index can return different frames of these videos on machines with and without PyAV**. Install PyAV on both, or set `frame_timestamps="off"` on both.
 
 ### GPU decoding with NVDEC
 
@@ -218,7 +229,7 @@ with sio.NVDECVideoReader("video.mp4") as reader:
 
 Before decoding, the reader checks that the GPU can decode the video. When it cannot (no GPU, an unsupported codec or pixel format, 10-bit video), it reads with PyAV on the CPU instead and `fallback_reason` says why; pass `strict=True` to raise an error instead. `sio.probe_nvdec(path)` runs the same check on its own.
 
-Frames are identical to the ones PyAV reads, in grayscale and in color, for codecs that every decoder decodes to the same pixels (H.264, HEVC, VP9). Color video is decoded on the GPU when it is 4:2:0 with an even width and height, which nearly all video is; otherwise it is read with PyAV. Frames are decoded in order: reading a frame before the last one read, or far ahead of it, seeks to the keyframe before it. Variable frame rate videos are sought by the timestamp of every frame (see [above](#variable-frame-rate-videos)). Videos whose container has no index or no timestamps to seek by (AVI files with B-frames) are decoded from the start instead.
+Frames are identical to the ones PyAV reads, in grayscale and in color, for codecs that every decoder decodes to the same pixels (H.264, HEVC, VP9). For color, this holds on x86 machines: on ARM (aarch64) ones, FFmpeg converts color to RGB with different code, so PyAV's color frames can differ slightly from the GPU's. Grayscale frames don't go through that conversion. Color video is decoded on the GPU when it is 4:2:0 with an even width and height, which nearly all video is; otherwise it is read with PyAV. Frames are decoded in order: reading a frame before the last one read, or far ahead of it, seeks to the keyframe before it. Variable frame rate videos are sought by the timestamp of every frame (see [above](#variable-frame-rate-videos)). Videos whose container has no index or no timestamps to seek by (AVI files with B-frames) are decoded from the start instead.
 
 ## Embedded videos
 
