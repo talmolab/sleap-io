@@ -256,6 +256,9 @@ def _mp4_edit(moov: bytes, trak: dict, movie_timescale: int, timescale: int):
     pos += 8
     offset = 0
     media = []
+    if count * (20 if version == 1 else 12) > elst[1] - pos:
+        # Damaged: more entries than the box holds.
+        return None
     for _ in range(count):
         if version == 1:
             duration, media_time = _u64(moov, pos), _s64(moov, pos + 8)
@@ -849,7 +852,8 @@ def frame_timestamps(
     Returns:
         The timestamps (cached per file), or None when the mode does not call for
         them, pyav is not installed, `filename` is a URL or not an MP4, MOV, MKV
-        or WebM file, or the timestamps read do not match what FFmpeg reports.
+        or WebM file, or the timestamps cannot be read or do not match what FFmpeg
+        reports.
     """
     if mode not in FRAME_TIMESTAMP_MODES:
         raise ValueError(
@@ -880,7 +884,9 @@ def frame_timestamps(
         return _read_timestamps(
             os.path.abspath(filename), stat.st_size, stat.st_mtime_ns, kind
         )
-    except (av.FFmpegError, OSError):
+    except Exception:
+        # A file this module cannot parse (a damaged or unusual index) may still be
+        # one the video plugins can read without the timestamps.
         return None
 
 
