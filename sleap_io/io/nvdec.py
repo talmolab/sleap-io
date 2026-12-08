@@ -341,7 +341,8 @@ class NVDECVideoReader:
     the Y plane with an exact 13-bit FFmpeg MPEG-to-full GPU LUT. Color reads
     convert NV12 to RGB on the GPU with the same BT.601 integer arithmetic as
     the PyAV backend (FFmpeg swscale on x86). Both are bit-identical to CPU PyAV
-    for codecs with bit-exact decoding such as H.264, HEVC and VP9.
+    for codecs with bit-exact decoding such as H.264, HEVC and VP9, except color
+    on other CPUs (aarch64), where swscale's conversion can differ slightly.
 
     Only 8-bit streams are decoded with NVDEC, and color only for 4:2:0 video
     with even frame dimensions; other streams fall back to PyAV.
@@ -369,6 +370,7 @@ class NVDECVideoReader:
         frame_timestamps: When to read the timestamp of every frame, to find
             frames exactly in variable frame rate video: ``"auto"``, ``"scan"`` or
             ``"off"``, as for :class:`~sleap_io.io.video_reading.MediaVideo`.
+            ``None`` uses the process-wide default.
     """
 
     def __init__(
@@ -380,7 +382,7 @@ class NVDECVideoReader:
         use_nvdec: bool | None = None,
         strict: bool = False,
         cuda_stream: int | None = None,
-        frame_timestamps: str = "auto",
+        frame_timestamps: str | None = None,
     ) -> None:
         """Initialize the video reader with optional hardware NVDEC decoding."""
         self.filename: str = (
@@ -402,9 +404,10 @@ class NVDECVideoReader:
         # Timestamps of every frame, for videos whose frames may not be evenly
         # spaced in time (and MKV, whose header has no frame count).
         from sleap_io.io._video_index import frame_timestamps as read_timestamps
+        from sleap_io.io.video_reading import _resolve_frame_timestamps
 
-        self.frame_timestamps: str = frame_timestamps
-        self._timestamps = read_timestamps(self.filename, mode=frame_timestamps)
+        self.frame_timestamps: str = _resolve_frame_timestamps(frame_timestamps)
+        self._timestamps = read_timestamps(self.filename, mode=self.frame_timestamps)
         if self._timestamps is not None:
             self._num_frames_hint = len(self._timestamps)
         # The container stores a frame count (it is not an estimate).
@@ -499,6 +502,7 @@ class NVDECVideoReader:
             self.filename,
             grayscale=self.grayscale,
             keep_open=False,
+            frame_timestamps=self.frame_timestamps,
             **({"plugin": plugin} if plugin is not None else {}),
         )
         self._num_frames_hint = int(mv.num_frames)  # pragma: no cover
@@ -903,7 +907,6 @@ class NVDECVideoReader:
         stop = min(total, start + batch_size)
         inds = list(range(start, stop))
         n = len(inds)
-        self._fallback_next_idx = stop
 
         use_pin = device.type == "cuda"
         if (
@@ -918,6 +921,7 @@ class NVDECVideoReader:
             )
         host_np = self._pinned_stage.numpy()
         self._fallback_backend.read_batch_into(inds, host_np[:n])
+        self._fallback_next_idx = stop
         # Blocking host-to-device copies: the pinned buffer is reused by the next
         # call, so an asynchronous copy still queued behind other GPU work would
         # read frames of the next batch.
@@ -976,15 +980,28 @@ class NVDECVideoReader:
         """Read `frame_inds` directly into preallocated `(>=N, H, W, C)` array `out`.
 
         Returns a zero-copy view ``out[:len(frame_inds)]``.
+
+        Raises:
+            IndexError: If any index is negative or past the last frame, before
+                anything is written to ``out``. When the container stores no frame
+                count (MKV), an index past the end is only found when it is read.
         """
         inds = [int(i) for i in frame_inds]
         n = len(inds)
         self._validate_out_numpy(n, out)
         if n == 0:
             return out[:0]
+        for frame_idx in inds:
+            if frame_idx < 0 or (
+                self._num_frames_exact and frame_idx >= self._num_frames_hint
+            ):
+                raise IndexError(f"Frame index {frame_idx} out of range.")
 
         if not self.using_nvdec:
-            return self._fallback_backend.read_batch_into(inds, out)
+            frames = self._fallback_backend.read_batch_into(inds, out)
+            # Sequential reads go on after these frames, as with NVDEC.
+            self._fallback_next_idx = max(inds) + 1
+            return frames
         return self._read_batch_into_nvdec(inds, out)  # pragma: no cover - needs GPU
 
     def _read_batch_into_nvdec(  # pragma: no cover - needs GPU
@@ -995,19 +1012,7 @@ class NVDECVideoReader:
         """Decode `inds` with NVDEC into `out` (sequential decode, bulk D2H copy)."""
         n = len(inds)
         torch = _import_torch()
-        # Normalize negative indices if any
-        if any(i < 0 for i in inds):
-            total = self.num_frames
-            inds = [total + i if i < 0 else i for i in inds]
-        if any(i < 0 for i in inds):
-            raise IndexError(f"Negative frame index out of range in {inds}.")
-
         unique_sorted = sorted(set(inds))
-        if self._num_frames_exact and unique_sorted[-1] >= self._num_frames_hint:
-            raise IndexError(
-                f"Frame index {unique_sorted[-1]} out of range "
-                f"(the video has {self._num_frames_hint} frames)."
-            )
 
         H, W, C = self.height, self.width, self.channels
         n_unique = len(unique_sorted)

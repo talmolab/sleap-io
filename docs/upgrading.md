@@ -45,10 +45,32 @@ These hold whatever you opt in to. Only the last one can raise an error.
 - **Exports and hidden points.** Label Studio skips hidden points. NWB predictions leaves a hidden point's frame out of that node's series (it reads back as NaN; 0.9 wrote the coordinates). NWB annotations writes occluded estimates with their coordinates and `node_visibility=False` (0.9 wrote NaN).
 - **Saves can embed preview frames.** `save_slp` (`preview="auto"`, the default) keeps preview frames the labels already hold and adds one downscaled JPEG frame when a local, non-embedded video already has an open reader. They go in an optional `/preview` group that doesn't change `format_id` or the layout, and that sleap-io 0.9 and SLEAP ignore. Pass `preview=False` to write none. See [Preview Frames](formats/slp.md#preview-frames).
 - **Analysis HDF5 names are variable-length UTF-8 strings.** `track_names`, `node_names` and `edge_names` were fixed-width byte strings (NumPy `S` dtype) in 0.9 and 0.10.0a0; they are now variable-length UTF-8 strings, like the new string datasets in the format. In h5py, `f["node_names"][:]` now returns an object array of `bytes` instead of an `S` array, so code that relied on the `S` dtype (its `.itemsize`, or `np.char` functions) needs changing; decoding each element with `.decode("utf-8")`, or reading with `f["node_names"].asstr("utf-8")[:]`, works for both (plain `.asstr()` fails on older files with non-ASCII names, whose UTF-8 bytes are tagged ASCII). Other HDF5 readers may return them as a different type too: MATLAB's `h5read`, for example, returns fixed-width strings as a padded character array but variable-length ones as a cell or string array. sleap-io reads both kinds. See [Analysis HDF5](formats/analysis_h5.md).
-- **Variable frame rate videos read the right frames.** In 0.9, jumping to a frame of a video whose frames are not evenly spaced in time (phone recordings, dropped frames) returned another frame with every plugin, while reading in order returned the right ones. With PyAV installed, the `opencv` and `pyav` plugins now read the timestamp of every frame from the index of such MP4 and MOV files (milliseconds, whatever the file size), so any read returns the same frame as reading in order. MKV files have no such index; pass `frame_timestamps="scan"` to read their frame timestamps too (about 2 s per hour of video on an SSD), which also makes their frame counts exact. See [Variable frame rate videos](model/video.md#variable-frame-rate-videos).
+- **Variable frame rate videos read the right frames.** In 0.9, jumping to a frame of a video whose frames are not evenly spaced in time (phone recordings, dropped frames) returned another frame with every plugin, while reading in order returned the right ones. With PyAV installed, the `opencv` and `pyav` plugins now read the timestamp of every frame from the index of such MP4 and MOV files (milliseconds, whatever the file size), so a read of any frame returns the one that reading in order returns, and the frame count can change. **Labels made on such a video by jumping to frames may belong to other images than the ones now shown**: see [Frame reads that differ from 0.10.0a1](#frame-reads-that-differ-from-0100a1) for which videos are affected and how to go back. MKV files have no such index; pass `frame_timestamps="scan"` to read their frame timestamps too (about 2 s per hour of video on an SSD), which also makes their frame counts exact. See [Variable frame rate videos](model/video.md#variable-frame-rate-videos).
 - **`save_coco` writes the box area** instead of 0, which changes COCO keypoint similarity (OKS) scores computed from exported files.
 - **Saved files mask URL passwords and tokens.** A video or labels file opened from a link with a password or a token-like parameter (`token`, `access_token`, `x-amz-security-token`, `sas`, `sig`) is saved with the secret masked, so a video whose link needs it won't reopen from the saved file until it is given the link again. S3 and GCS signed links are saved whole (see [Credentials in saved files](remote.md#credentials-in-saved-files)).
 - **`LabelsSet.save` passes SLP options on** to `save_slp`, so an argument it doesn't accept now raises a `TypeError` instead of being ignored.
+
+## Frame reads that differ from 0.10.0a1
+
+Since 0.10.0a1 (and 0.9), the image that `video[i]` returns, and `len(video)`, can change for some videos. All of these must hold:
+
+- **PyAV is installed.** It is used to read the timestamps even when OpenCV reads the frames, so the same script can return different frames on two machines if only one of them has PyAV. Without PyAV, nothing changes.
+- **The video is read with the `opencv` plugin (the default when installed) or the `pyav` plugin.** The `FFMPEG` plugin reads as before.
+- **It is a local MP4 or MOV file whose header does not show evenly spaced frames**: phone and screen recordings, recordings that dropped frames, and videos cut without re-encoding. MKV and WebM change only with `frame_timestamps="scan"`. AVI files, image sequences, HDF5 files, frames embedded in a `.pkg.slp` and videos opened from a URL don't change this way.
+
+In those videos, a read that jumps to a frame used to land on another frame, often a few frames away, and now lands on the one that reading in order returns. Files whose frames are in fact evenly spaced return the same frames either way. Labels keep their frame indices, so if frames were labeled after jumping to them in an affected video, the labels may now be shown on a different image. Check a few labeled frames before retraining or exporting from such a project.
+
+**To read frames as before,** run this first, before loading any labels or videos:
+
+```python
+import sleap_io as sio
+
+sio.set_default_frame_timestamps("off")
+```
+
+It holds for the current process. Videos sent from it to worker processes (data loaders, `multiprocessing`) keep reading as they do here, but a worker that loads labels or videos itself needs the same line. For one video, pass `frame_timestamps="off"` to `sio.load_video`, or call `video.open(frame_timestamps="off")`; the choice is kept when that video is reopened, copied or pickled. It is not saved in labels files, so make it again after loading one.
+
+`"off"` does not undo fixes to the `pyav` plugin itself, which 0.10.0a2 also has: jumping to frames in open-GOP video (the x265 default) and in AVI files with B-frames now lands on the right ones, and the first frame of a video whose grayscale is detected can differ by a level or two.
 
 ## Python and PyAV
 

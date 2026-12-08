@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -744,3 +745,33 @@ def test_frame_timestamps_lookups(vfr_video_path):
     one = FrameTimestamps(np.array([5]), np.array([5]), Fraction(1, 1000), 0)
     assert one.index_of_msec(5.0) == 0
     assert one.index_of_msec(6.0) is None
+
+
+def test_frame_timestamps_unparsable_index(tmp_path):
+    """A damaged index that FFmpeg tolerates falls back to no timestamps."""
+    av = pytest.importorskip("av")
+    data = bytearray(
+        Path(write_marker_video(tmp_path / "source.mp4", vfr_pts_ms(30))).read_bytes()
+    )
+    # The time scale of the movie header, which edit list times are divided by.
+    pos = data.index(b"mvhd") + 16
+    data[pos : pos + 4] = bytes(4)
+    path = tmp_path / "bad.mp4"
+    path.write_bytes(data)
+    with av.open(path.as_posix()) as container:
+        assert next(container.decode(video=0)) is not None
+    assert frame_timestamps(path.as_posix(), mode="scan") is None
+
+
+def test_mp4_samples_edit_list_count_too_large(tmp_path):
+    """An edit list that claims more entries than it holds is not read."""
+    elst = _full_box(b"elst", 0, 0, _u(0x7FFFFFFF) + _u(100) + _u(0) + _u(0x10000))
+    path = tmp_path / "bad.mp4"
+    path.write_bytes(
+        _box(
+            b"moov",
+            _mvhd(1000),
+            _trak(1, 1000, b"vide", _stbl([(2, 10)]), edts=_box(b"edts", elst)),
+        )
+    )
+    assert _mp4_samples(path.as_posix()) is None

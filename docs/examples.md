@@ -1163,8 +1163,12 @@ print(sio.get_default_video_plugin())  # "FFMPEG"
 !!! note "Which backend is used by default"
 
     When no plugin is set, sleap-io uses the first installed backend in the order
-    OpenCV, FFMPEG, PyAV. Installing PyAV does not change which backend reads
-    your videos (apart from AV1, below).
+    OpenCV, FFMPEG, PyAV. Installing PyAV does not change which backend decodes
+    your videos (apart from AV1, below), but it can change which frame OpenCV
+    returns for an index: in MP4 and MOV files whose frames are not evenly spaced
+    in time, PyAV is also used to find frames by their timestamps. See
+    [Variable frame rate videos](model/video.md#variable-frame-rate-videos) for
+    when this applies and how to turn it off.
 
 !!! tip "Reading faster with PyAV"
 
@@ -1173,7 +1177,8 @@ print(sio.get_default_video_plugin())  # "FFMPEG"
     use it, pass `plugin="pyav"` to `sio.load_video()` or call
     `sio.set_default_video_plugin("pyav")`. Its pixel values can differ from
     OpenCV's by a level or two, and for MKV files, which store no frame count,
-    both estimate the number of frames from the duration and frame rate.
+    both estimate the number of frames from the duration and frame rate (pass
+    `frame_timestamps="scan"` to count them).
 
 !!! note "AV1 videos"
 
@@ -1226,6 +1231,7 @@ print(sio.get_default_image_plugin())  # "opencv"
     - [`set_default_image_plugin`](formats/#sleap_io.set_default_image_plugin): Set image encoding backend
     - [`get_default_video_plugin`](formats/#sleap_io.get_default_video_plugin): Get current video backend
     - [`get_default_image_plugin`](formats/#sleap_io.get_default_image_plugin): Get current image backend
+    - [`set_default_frame_timestamps`, `get_default_frame_timestamps`](model/video.md#variable-frame-rate-videos): Set or get how frames are found in variable frame rate videos
 
 ## Segmentation
 

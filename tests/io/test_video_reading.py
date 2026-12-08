@@ -31,8 +31,11 @@ from sleap_io.io.video_reading import (
     TiffVideo,
     VideoBackend,
     _frame_timestamps,
+    _FrameTimestamps,
     _has_tiff_orientation,
     _probe_video_codec,
+    get_default_frame_timestamps,
+    set_default_frame_timestamps,
 )
 from sleap_io.transform.frame import crop_frame
 from tests.fixtures.videos import (
@@ -4188,3 +4191,191 @@ def test_media_video_vfr_pickle_keeps_timestamps(vfr_video_path):
         clone.close()
     finally:
         backend.close()
+
+
+@pytest.fixture
+def reset_default_frame_timestamps():
+    """Clear the process-wide default of `frame_timestamps` after the test."""
+    yield
+    set_default_frame_timestamps(None)
+
+
+def test_default_frame_timestamps_exported(reset_default_frame_timestamps):
+    """The process-wide default is set and read from the top-level package."""
+    for name in ("get_default_frame_timestamps", "set_default_frame_timestamps"):
+        assert name in sio.__all__
+    assert sio.get_default_frame_timestamps() is None
+    for mode in ("off", None):
+        sio.set_default_frame_timestamps(mode)
+        assert sio.get_default_frame_timestamps() == mode
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_default_frame_timestamps(tmp_path, plugin, reset_default_frame_timestamps):
+    """The process-wide default applies unless `frame_timestamps` is passed."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    path = write_marker_video(tmp_path / "vfr.mp4", vfr_pts_ms())
+    assert get_default_frame_timestamps() is None
+    opened_before = sio.load_video(path, plugin=plugin)
+    assert opened_before.backend.frame_timestamps == "auto"
+
+    set_default_frame_timestamps("off")
+    assert get_default_frame_timestamps() == "off"
+    video = sio.load_video(path, plugin=plugin)
+    assert video.backend.frame_timestamps == "off"
+    assert video.backend._timestamps() is None
+    explicit = sio.load_video(path, plugin=plugin, frame_timestamps="auto")
+    assert len(explicit.backend._timestamps()) == VFR_VIDEO_FRAMES
+    reader = sio.NVDECVideoReader(path, use_nvdec=False)
+    assert reader.frame_timestamps == "off"
+    assert reader._timestamps is None
+    reader.close()
+
+    # An open video keeps reading as it did until it is opened again.
+    assert opened_before.backend.frame_timestamps == "auto"
+    opened_before.open()
+    assert opened_before.backend.frame_timestamps == "off"
+
+    set_default_frame_timestamps(None)
+    assert MediaVideo(path, plugin=plugin).frame_timestamps == "auto"
+    with pytest.raises(ValueError, match="frame_timestamps"):
+        set_default_frame_timestamps("always")
+
+
+@pytest.mark.parametrize("keep_open", [True, False])
+def test_opencv_timestamps_do_not_match(tmp_path, keep_open):
+    """OpenCV reports other times than the timestamps: frames are read in order."""
+    pytest.importorskip("cv2")
+    path = write_marker_video(tmp_path / "vfr.mp4", vfr_pts_ms())
+    timestamps = _frame_timestamps(path, "scan")
+    backend = MediaVideo(path, plugin="opencv", grayscale=True, keep_open=keep_open)
+    # As if OpenCV measured times from 10 s before the stream starts.
+    backend._frame_ts = _FrameTimestamps(
+        timestamps.pts,
+        timestamps.keyframe_pts,
+        timestamps.time_base,
+        timestamps.start_time - int(10 / timestamps.time_base),
+    )
+    backend._frame_ts_checked = True
+    try:
+        for frame_idx in [30, 31, 5, 60, 0]:
+            assert vfr_marker(backend.get_frame(frame_idx)) == frame_idx
+        assert backend._opencv_in_order
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("bad", [[0, 2, -1], [0, 2, 100_000]])
+@pytest.mark.parametrize(
+    "fixture_name, plugin",
+    [
+        ("centered_pair_low_quality_path", "opencv"),
+        ("centered_pair_low_quality_path", "pyav"),
+        ("centered_pair_low_quality_path", "FFMPEG"),
+        ("centered_pair_frame_paths", "imageio"),
+        ("multipage_tiff_path", None),
+        ("stacked_tiff_path", None),
+        ("slp_minimal_pkg", None),
+    ],
+)
+@pytest.mark.parametrize("crop", [False, True])
+def test_read_batch_into_out_of_range(request, fixture_name, plugin, bad, crop):
+    """An index out of range raises before any frame is read, on every backend."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    kwargs = {} if plugin is None else {"plugin": plugin}
+    filename = request.getfixturevalue(fixture_name)
+    h, w, c = VideoBackend.from_filename(filename, **kwargs).img_shape
+    backend = VideoBackend.from_filename(filename, **kwargs)
+    if crop:
+        h, w = 32, 32
+        backend = CropVideoBackend.wrap(backend, (0, 0, w, h))
+    if fixture_name == "slp_minimal_pkg":
+        bad = [0 if i == 2 else i for i in bad]
+    out = np.full((len(bad), h, w, c), 7, dtype=np.uint8)
+    try:
+        with pytest.raises(IndexError, match=f"^Frame index {bad[-1]} out of range"):
+            backend.read_batch_into(bad, out)
+        assert (out == 7).all()
+        assert backend.grayscale is None
+        backend.read_batch_into([0], out)
+        assert not (out[0] == 7).all()
+    finally:
+        backend.close()
+
+
+def test_tiff_explicit_format(tmp_path):
+    """An explicit `format` is used in place of the one guessed from the shape."""
+    n, h, w = 6, 20, 32
+    stack = np.random.default_rng(0).integers(0, 255, (n, h, w), dtype=np.uint8)
+    path = (tmp_path / "stack.tif").as_posix()
+    iio.imwrite(path, stack)
+    # A stack of frames that are not square is taken for (H, W, T) by default.
+    assert VideoBackend.from_filename(path).format == "HWT"
+
+    backend = VideoBackend.from_filename(path, format="THW", grayscale=True)
+    assert type(backend) is TiffVideo
+    assert backend.format == "THW"
+    assert backend.shape == (n, h, w, 1)
+    np.testing.assert_array_equal(backend.get_frames(range(n))[..., 0], stack)
+
+    # A layout that does not fit the file, and one that does not exist.
+    with pytest.raises(ValueError, match="cannot be read with format THWC"):
+        VideoBackend.from_filename(path, format="THWC").num_frames
+    with pytest.raises(ValueError, match="TIFF format must be one of"):
+        VideoBackend.from_filename(path, format="TWH")
+
+
+def test_tiff_explicit_format_narrow_frames(tmp_path):
+    """Frames 3 pixels wide are a stack, not an RGB image, if `format` says so."""
+    stack = np.arange(6 * 20 * 3, dtype=np.uint8).reshape(6, 20, 3)
+    path = (tmp_path / "stack.tif").as_posix()
+    iio.imwrite(path, stack)
+    assert type(VideoBackend.from_filename(path)) is ImageVideo
+    backend = VideoBackend.from_filename(path, format="THW", grayscale=True)
+    assert backend.shape == (6, 20, 3, 1)
+    np.testing.assert_array_equal(backend.get_frame(4)[..., 0], stack[4])
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+@pytest.mark.parametrize("grayscale", [None, True])
+def test_read_batch_into_estimated_num_frames(tmp_path, plugin, grayscale):
+    """Frames past an estimated frame count that is too low can be read."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    n = 60
+    path = write_marker_video(
+        tmp_path / "e.mkv", [round(i * 1000 / 60) for i in range(n)]
+    )
+    backend = MediaVideo(path, plugin=plugin, grayscale=grayscale)
+    assert backend.num_frames < n  # 60 fps, but the header says 30.
+    c = 1 if backend.detect_grayscale() else 3
+    backend.close()
+
+    backend = MediaVideo(path, plugin=plugin, grayscale=grayscale)
+    reader = sio.NVDECVideoReader(path, use_nvdec=False, grayscale=c == 1)
+    out = np.zeros((n, 96, 128, c), dtype=np.uint8)
+    try:
+        for read_batch_into in (backend.read_batch_into, reader.read_batch_into):
+            out[:] = 0
+            frames = read_batch_into(list(range(n)), out)
+            assert [vfr_marker(f) for f in frames] == list(range(n))
+            with pytest.raises(IndexError, match="^Frame index -1 out of range"):
+                read_batch_into([0, -1], out)
+        if plugin == "pyav":
+            with pytest.raises(IndexError):
+                MediaVideo(path, plugin=plugin, grayscale=grayscale).read_batch_into(
+                    [n + 50], out
+                )
+    finally:
+        backend.close()
+        reader.close()
+
+    # With the timestamps the count is exact, and is checked first.
+    backend = MediaVideo(path, plugin=plugin, frame_timestamps="scan")
+    out[:] = 7
+    with pytest.raises(IndexError, match=f"^Frame index {n} out of range"):
+        backend.read_batch_into([0, n], out)
+    assert (out == 7).all()
+    backend.close()

@@ -379,9 +379,9 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             for k, idx in enumerate(inds):
                 if idx < 0:
                     raise IndexError(f"Frame index {idx} out of range.")
-                if idx != self._next_idx:
-                    self._seek(idx, constant_framerate=constant_framerate)
                 try:
+                    if idx != self._next_idx:
+                        self._seek(idx, constant_framerate=constant_framerate)
                     frame = next(self._decoder)
                 except StopIteration as exc:
                     raise IndexError(f"Failed to read frame index {idx}.") from exc
@@ -566,6 +566,66 @@ def get_default_video_plugin() -> str | None:
         'opencv'
     """
     return _default_video_plugin
+
+
+# Global default for when to read the timestamp of every frame
+_default_frame_timestamps: str | None = None
+
+
+def set_default_frame_timestamps(mode: str | None) -> None:
+    """Set the default `frame_timestamps` for all subsequently opened videos.
+
+    This decides how frames are found in videos whose frames are not evenly spaced
+    in time (variable frame rate). It applies to this process only, and to videos
+    for which no `frame_timestamps` was chosen: one passed to `load_video`,
+    `Video.from_filename`, `Video.open` or a backend always wins. A video that is
+    already open keeps reading as it does until it is opened again. A pickled `Video`
+    takes the current default with it, so it reads the same frames in other processes.
+
+    Args:
+        mode: One of "auto", "scan" or "off" (see `MediaVideo`). "off" finds frames
+            from the frame rate, as sleap-io did before 0.10.0a2. If None, clears
+            the preference, which restores "auto".
+
+    Raises:
+        ValueError: If `mode` is not one of the above.
+
+    Examples:
+        >>> import sleap_io as sio
+        >>> sio.set_default_frame_timestamps("off")
+        >>> sio.set_default_frame_timestamps(None)  # Clear preference
+    """
+    global _default_frame_timestamps
+    if mode is not None and mode not in FRAME_TIMESTAMP_MODES:
+        raise ValueError(
+            f"frame_timestamps must be one of {FRAME_TIMESTAMP_MODES}, got {mode!r}."
+        )
+    _default_frame_timestamps = mode
+
+
+def get_default_frame_timestamps() -> str | None:
+    """Get the current default `frame_timestamps`.
+
+    Returns:
+        The current default ("auto", "scan" or "off"), or None if not set, in which
+        case videos are opened with "auto".
+
+    Examples:
+        >>> import sleap_io as sio
+        >>> sio.get_default_frame_timestamps()
+        None
+        >>> sio.set_default_frame_timestamps("off")
+        >>> sio.get_default_frame_timestamps()
+        'off'
+    """
+    return _default_frame_timestamps
+
+
+def _resolve_frame_timestamps(mode: str | None) -> str:
+    """Return `mode`, or the process-wide default if it is None."""
+    if mode is not None:
+        return mode
+    return _default_frame_timestamps or "auto"
 
 
 # Global default image plugin for encoding/decoding embedded images
@@ -943,6 +1003,32 @@ def _opencv_bgr_to_gray(img: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(img[..., 0:1])
 
 
+def _restore_fields(instance: object, state: dict) -> None:
+    """Set the fields of a slotted attrs object from its pickled state.
+
+    Fields missing from `state`, because the version that pickled it did not have
+    them, get their defaults. Validators are skipped, which is safe since the state
+    came from a valid object.
+
+    Args:
+        instance: The object to restore, created without calling `__init__`.
+        state: The values of its fields by name.
+    """
+    fields = attrs.fields(type(instance))
+    for field in fields:
+        if field.name in state:
+            object.__setattr__(instance, field.name, state[field.name])
+    # Defaults come second, because some are made from the other fields.
+    for field in fields:
+        if field.name in state or field.default is attrs.NOTHING:
+            continue
+        default = field.default
+        if isinstance(default, attrs.Factory):
+            factory = default.factory
+            default = factory(instance) if default.takes_self else factory()
+        object.__setattr__(instance, field.name, default)
+
+
 @attrs.define
 class VideoBackend:
     """Base class for video backends.
@@ -1012,13 +1098,8 @@ class VideoBackend:
         return state
 
     def __setstate__(self, state: dict) -> None:
-        """Restore state from pickling/deepcopy.
-
-        attrs slotted classes need ``object.__setattr__`` to set slots directly.
-        Validators are skipped, which is safe since state came from a valid object.
-        """
-        for key, value in state.items():
-            object.__setattr__(self, key, value)
+        """Restore state from pickling/deepcopy, also of an earlier version."""
+        _restore_fields(self, state)
 
     def close(self) -> None:
         """Release the cached open reader handle, if any.
@@ -1084,6 +1165,13 @@ class VideoBackend:
                 - For MediaVideo: plugin (str): Video plugin to use. One of "opencv",
                   "FFMPEG", or "pyav". Also accepts aliases (case-insensitive).
                   If None, uses global default if set, otherwise auto-detects.
+                  frame_timestamps (str): When to read the timestamp of every frame.
+                  One of "auto", "scan" or "off". If None, uses the default set with
+                  `set_default_frame_timestamps`, otherwise "auto".
+                - For TiffVideo: format (str): Layout of the stack. One of
+                  "multi_page", "THW", "HWT", "THWC" or "CHWT". If None, detected
+                  from the pages and shape of the file, which cannot tell "THW" from
+                  "HWT" when the frames are not square.
                 - For HDF5Video: input_format (str), frame_map (dict),
                   source_filename (str),
                   source_inds (np.ndarray), image_format (str). See HDF5Video for
@@ -1128,12 +1216,21 @@ class VideoBackend:
                 filename, grayscale=grayscale, **_get_valid_kwargs(ImageVideo, kwargs)
             )
         elif ext_token.endswith(("tif", "tiff")):
-            # Detect TIFF format
-            format_type, metadata = TiffVideo.detect_format(filename)
+            tiff_kwargs = _get_valid_kwargs(TiffVideo, kwargs)
+            if tiff_kwargs.get("format") is not None:
+                # The caller knows the layout, which the shape alone may not tell.
+                if tiff_kwargs["format"] not in TiffVideo.FORMATS:
+                    raise ValueError(
+                        f"TIFF format must be one of {TiffVideo.FORMATS}, got "
+                        f"{tiff_kwargs['format']!r}."
+                    )
+                format_type, metadata = "explicit", {}
+            else:
+                # Detect TIFF format
+                format_type, metadata = TiffVideo.detect_format(filename)
 
-            if format_type in ("multi_page", "rank3_video", "rank4_video"):
+            if format_type in ("explicit", "multi_page", "rank3_video", "rank4_video"):
                 # Use TiffVideo for multi-page or multi-dimensional TIFFs
-                tiff_kwargs = _get_valid_kwargs(TiffVideo, kwargs)
                 # Add format if detected
                 if format_type in ("rank3_video", "rank4_video"):
                     tiff_kwargs["format"] = metadata.get("format")
@@ -1463,6 +1560,29 @@ class VideoBackend:
 
         return imgs
 
+    def _check_frame_inds(self, frame_inds: list) -> None:
+        """Raise if any of `frame_inds` is not a frame of the video.
+
+        No frame is read, unless the backend needs to in order to count them.
+
+        Args:
+            frame_inds: Frame indices to check.
+
+        Raises:
+            IndexError: If any index is negative, or past the last frame when the
+                number of frames is known exactly.
+        """
+        n_frames = self._exact_num_frames()
+        for frame_idx in frame_inds:
+            if frame_idx < 0 or (n_frames is not None and frame_idx >= n_frames):
+                raise IndexError(f"Frame index {frame_idx} out of range.")
+
+    def _exact_num_frames(self) -> int | None:
+        """Return the number of frames, or None if it can only be estimated."""
+        if self._cached_shape is not None:
+            return self._cached_shape[0]
+        return self.num_frames
+
     def read_batch(self, frame_inds) -> np.ndarray:
         """Read a batch of frames into a newly allocated `(N, H, W, C)` array.
 
@@ -1483,6 +1603,10 @@ class VideoBackend:
 
         Returns:
             Zero-copy view ``out[:len(frame_inds)]`` populated with the frames.
+
+        Raises:
+            IndexError: If any index is negative or not a frame of the video, before
+                anything is written to ``out``.
         """
         inds = list(frame_inds)
         n = len(inds)
@@ -1497,6 +1621,7 @@ class VideoBackend:
             )
         if n == 0:
             return out[:0]
+        self._check_frame_inds(inds)
 
         imgs = self.get_frames(inds)
         if out.shape[1:] != imgs.shape[1:]:
@@ -1584,17 +1709,34 @@ class MediaVideo(VideoBackend):
             them for MKV and WebM, which have no such index: the header of every
             frame is read (about 1% of a large file, about 2 s per hour of video
             on an SSD), which also makes their frame counts exact. `"off"` never
-            reads them: frames are found from the frame rate.
+            reads them: frames are found from the frame rate. If `None`, uses the
+            default set with `set_default_frame_timestamps`, else `"auto"`.
     """
 
     plugin: str = attrs.field()
-    frame_timestamps: str = attrs.field(
-        default="auto", validator=attrs.validators.in_(FRAME_TIMESTAMP_MODES)
+    frame_timestamps: str | None = attrs.field(
+        default=None,
+        validator=attrs.validators.optional(
+            attrs.validators.in_(FRAME_TIMESTAMP_MODES)
+        ),
+    )
+    # Whether `frame_timestamps` was chosen for this video (not the default), so that
+    # `Video` keeps it when it opens the video again.
+    _frame_timestamps_chosen: bool = attrs.field(
+        default=False, init=False, repr=False, eq=False
     )
     _frame_ts: _FrameTimestamps | None = attrs.field(
         default=None, init=False, repr=False, eq=False
     )
     _frame_ts_checked: bool = attrs.field(
+        default=False, init=False, repr=False, eq=False
+    )
+    # The number of frames, or -1 if it can only be estimated (see `_exact_num_frames`).
+    _cached_num_frames: int | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
+    # Set when the times OpenCV reports turn out not to be those of the frames.
+    _opencv_in_order: bool = attrs.field(
         default=False, init=False, repr=False, eq=False
     )
 
@@ -1606,6 +1748,22 @@ class MediaVideo(VideoBackend):
         object.__setattr__(self, attribute.name, normalized)
 
     EXTS = ("mp4", "avi", "mov", "mj2", "mkv")
+
+    def __attrs_post_init__(self) -> None:
+        """Settle `frame_timestamps`, so a later change of default does not alter it."""
+        self._frame_timestamps_chosen = self.frame_timestamps is not None
+        self.frame_timestamps = _resolve_frame_timestamps(self.frame_timestamps)
+
+    def __setstate__(self, state: dict) -> None:
+        """Restore state from pickling/deepcopy, also of an earlier version.
+
+        Defining this also makes attrs leave `VideoBackend.__getstate__` in place,
+        which drops the open reader.
+        """
+        super(MediaVideo, self).__setstate__(state)
+        if "_frame_timestamps_chosen" not in state:
+            self._frame_timestamps_chosen = self.frame_timestamps not in (None, "auto")
+        self.frame_timestamps = _resolve_frame_timestamps(self.frame_timestamps)
 
     def _timestamps(self) -> _FrameTimestamps | None:
         """Timestamps of every frame, if `frame_timestamps` calls for them.
@@ -1751,6 +1909,31 @@ class MediaVideo(VideoBackend):
             n_frames = legacy_reader.count_frames()
         return n_frames
 
+    def _exact_num_frames(self) -> int | None:
+        """Return the number of frames, or None if it can only be estimated.
+
+        The count is kept, since finding it can open the file again.
+        """
+        if self._cached_num_frames is None:
+            self._cached_num_frames = (
+                super(MediaVideo, self)._exact_num_frames()
+                if self._num_frames_is_exact()
+                else -1
+            )
+        return None if self._cached_num_frames < 0 else self._cached_num_frames
+
+    def _num_frames_is_exact(self) -> bool:
+        """Whether `num_frames` is a count, not an estimate from the duration."""
+        if self.plugin == "FFMPEG" or self._timestamps() is not None:
+            return True
+        if "av" in sys.modules:
+            try:
+                with av.open(self.filename) as container:
+                    return container.streams.video[0].frames > 0
+            except (av.FFmpegError, OSError, IndexError):
+                pass
+        return not _extension_token(self.filename).endswith("mkv")
+
     @property
     def fps(self) -> float | None:
         """Frames per second from video container metadata.
@@ -1881,6 +2064,8 @@ class MediaVideo(VideoBackend):
         """
         if not 0 <= frame_idx < len(timestamps):
             return reader, None
+        if self._opencv_in_order:
+            return self._opencv_read_in_order(reader, frame_idx)
 
         def _position_after_read() -> int | None:
             return timestamps.index_of_msec(reader.get(cv2.CAP_PROP_POS_MSEC))
@@ -1931,12 +2116,42 @@ class MediaVideo(VideoBackend):
                 break
             margin_ms = margin_ms * 2 + 1000.0
 
-        # Last resort: read every frame from the start.
+        # Last resort: read every frame from the start, which needs no times. If they
+        # are not the times OpenCV reports, read like this from now on.
         reader.release()
         reader = cv2.VideoCapture(self.filename)
         if self.keep_open:
             self._open_reader = reader
-        return reader, _read_forward(0)
+        reader, img = self._opencv_read_in_order(reader, frame_idx)
+        if img is not None and _position_after_read() != frame_idx:
+            self._opencv_in_order = True
+        return reader, img
+
+    def _opencv_read_in_order(
+        self, reader: cv2.VideoCapture, frame_idx: int
+    ) -> tuple[cv2.VideoCapture, np.ndarray | None]:
+        """Read one frame with an OpenCV capture that never seeks.
+
+        Frames are counted as they are read, starting over for an earlier frame.
+
+        Args:
+            reader: The OpenCV capture to read with, which has not been sought.
+            frame_idx: Index of frame to read.
+
+        Returns:
+            A tuple of `(reader, img)`, as `_opencv_read` returns.
+        """
+        position = int(reader.get(cv2.CAP_PROP_POS_FRAMES))
+        if position > frame_idx:
+            reader.release()
+            reader = cv2.VideoCapture(self.filename)
+            if self.keep_open:
+                self._open_reader = reader
+            position = 0
+        for _ in range(frame_idx - position):
+            reader.grab()
+        success, img = reader.read()
+        return reader, (img if success else None)
 
     def _opencv_get_reader(self) -> tuple[cv2.VideoCapture, bool]:
         """Return `(reader, should_release)` for an OpenCV read."""
@@ -1969,7 +2184,10 @@ class MediaVideo(VideoBackend):
         """
 
         def _read_from(reader) -> tuple[np.ndarray, np.ndarray]:
-            rgb = reader.read(index=frame_idx, **self._imageio_read_kwargs)
+            try:
+                rgb = reader.read(index=frame_idx, **self._imageio_read_kwargs)
+            except StopIteration as exc:
+                raise IndexError(f"Failed to read frame index {frame_idx}.") from exc
             gray = np.ascontiguousarray(reader.last_frame_gray()[..., None])
             return rgb, gray
 
@@ -2057,6 +2275,13 @@ class MediaVideo(VideoBackend):
 
         Returns:
             Zero-copy view ``out[:len(frame_inds)]``.
+
+        Raises:
+            IndexError: If any index is negative or past the last frame, before
+                anything is written to ``out``. When the number of frames is only an
+                estimate (MKV without `frame_timestamps="scan"`), an index past the
+                end is only found when it is read, after earlier frames were
+                written, and OpenCV may return another frame for it.
         """
         inds = list(frame_inds)
         n = len(inds)
@@ -2071,6 +2296,7 @@ class MediaVideo(VideoBackend):
             )
         if n == 0:
             return out[:0]
+        self._check_frame_inds(inds)
 
         # Auto-detect grayscale on first call without losing sequential position.
         start_k = 0
@@ -2796,6 +3022,15 @@ class HDF5Video(VideoBackend):
         else:
             return frame_idx < len(self)
 
+    def _check_frame_inds(self, frame_inds: list) -> None:
+        """Raise if any of `frame_inds` is not a frame (or embedded frame)."""
+        if not self.frame_map:
+            super(HDF5Video, self)._check_frame_inds(frame_inds)
+            return
+        for frame_idx in frame_inds:
+            if frame_idx not in self.frame_map:
+                raise IndexError(f"Frame index {frame_idx} out of range.")
+
     @_remote._redacting_errors()
     def get_frame_raw_bytes(self, frame_idx: int) -> np.ndarray | None:
         """Get raw encoded bytes for a frame without decoding.
@@ -3426,7 +3661,7 @@ class ImageVideo(VideoBackend):
         return int(height), int(width)
 
 
-@attrs.define
+@attrs.define(getstate_setstate=False)
 class TiffVideo(VideoBackend):
     """Video backend for reading multi-page TIFF stacks.
 
@@ -3441,7 +3676,11 @@ class TiffVideo(VideoBackend):
     """
 
     EXTS = ("tif", "tiff")
+    FORMATS = ("multi_page", "THW", "HWT", "THWC", "CHWT")
     format: str | None = None
+    _cached_num_frames: int | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
 
     @staticmethod
     def is_multipage(filename: str) -> bool:
@@ -3622,9 +3861,19 @@ class TiffVideo(VideoBackend):
                     break
             return frame_count
         else:
-            # For rank3/rank4 formats, detect from shape
-            format_type, metadata = TiffVideo.detect_format(self.filename)
-            return metadata.get("n_frames", 1)
+            # For rank3/rank4 formats, the length of the time axis
+            shape = iio.imread(self.filename).shape
+            if len(shape) != len(self.format):
+                raise ValueError(
+                    f"TIFF of shape {shape} cannot be read with format {self.format}."
+                )
+            return int(shape[self.format.index("T")])
+
+    def _exact_num_frames(self) -> int:
+        """Return the number of frames, kept since counting them reads the file."""
+        if self._cached_num_frames is None:
+            self._cached_num_frames = super(TiffVideo, self)._exact_num_frames()
+        return self._cached_num_frames
 
     def _read_frame(self, frame_idx: int) -> np.ndarray:
         """Read a single frame from the TIFF stack.
@@ -3855,6 +4104,10 @@ class CropVideoBackend(VideoBackend):
             ``True`` if the inner backend contains the index, else ``False``.
         """
         return self.inner.has_frame(frame_idx)
+
+    def _check_frame_inds(self, frame_inds: list) -> None:
+        """Raise if any of `frame_inds` is not a frame (delegates to inner)."""
+        self.inner._check_frame_inds(frame_inds)
 
     @_remote._redacting_errors()
     def read_test_frame(self) -> np.ndarray:
