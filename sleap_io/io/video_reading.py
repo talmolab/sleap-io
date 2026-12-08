@@ -579,7 +579,8 @@ def set_default_frame_timestamps(mode: str | None) -> None:
     in time (variable frame rate). It applies to this process only, and to videos
     for which no `frame_timestamps` was chosen: one passed to `load_video`,
     `Video.from_filename`, `Video.open` or a backend always wins. A video that is
-    already open keeps reading as it does until it is opened again.
+    already open keeps reading as it does until it is opened again. A pickled `Video`
+    takes the current default with it, so it reads the same frames in other processes.
 
     Args:
         mode: One of "auto", "scan" or "off" (see `MediaVideo`). "off" finds frames
@@ -1002,6 +1003,32 @@ def _opencv_bgr_to_gray(img: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(img[..., 0:1])
 
 
+def _restore_fields(instance: object, state: dict) -> None:
+    """Set the fields of a slotted attrs object from its pickled state.
+
+    Fields missing from `state`, because the version that pickled it did not have
+    them, get their defaults. Validators are skipped, which is safe since the state
+    came from a valid object.
+
+    Args:
+        instance: The object to restore, created without calling `__init__`.
+        state: The values of its fields by name.
+    """
+    fields = attrs.fields(type(instance))
+    for field in fields:
+        if field.name in state:
+            object.__setattr__(instance, field.name, state[field.name])
+    # Defaults come second, because some are made from the other fields.
+    for field in fields:
+        if field.name in state or field.default is attrs.NOTHING:
+            continue
+        default = field.default
+        if isinstance(default, attrs.Factory):
+            factory = default.factory
+            default = factory(instance) if default.takes_self else factory()
+        object.__setattr__(instance, field.name, default)
+
+
 @attrs.define
 class VideoBackend:
     """Base class for video backends.
@@ -1071,13 +1098,8 @@ class VideoBackend:
         return state
 
     def __setstate__(self, state: dict) -> None:
-        """Restore state from pickling/deepcopy.
-
-        attrs slotted classes need ``object.__setattr__`` to set slots directly.
-        Validators are skipped, which is safe since state came from a valid object.
-        """
-        for key, value in state.items():
-            object.__setattr__(self, key, value)
+        """Restore state from pickling/deepcopy, also of an earlier version."""
+        _restore_fields(self, state)
 
     def close(self) -> None:
         """Release the cached open reader handle, if any.
@@ -1730,6 +1752,17 @@ class MediaVideo(VideoBackend):
     def __attrs_post_init__(self) -> None:
         """Settle `frame_timestamps`, so a later change of default does not alter it."""
         self._frame_timestamps_chosen = self.frame_timestamps is not None
+        self.frame_timestamps = _resolve_frame_timestamps(self.frame_timestamps)
+
+    def __setstate__(self, state: dict) -> None:
+        """Restore state from pickling/deepcopy, also of an earlier version.
+
+        Defining this also makes attrs leave `VideoBackend.__getstate__` in place,
+        which drops the open reader.
+        """
+        super(MediaVideo, self).__setstate__(state)
+        if "_frame_timestamps_chosen" not in state:
+            self._frame_timestamps_chosen = self.frame_timestamps not in (None, "auto")
         self.frame_timestamps = _resolve_frame_timestamps(self.frame_timestamps)
 
     def _timestamps(self) -> _FrameTimestamps | None:
@@ -3628,7 +3661,7 @@ class ImageVideo(VideoBackend):
         return int(height), int(width)
 
 
-@attrs.define
+@attrs.define(getstate_setstate=False)
 class TiffVideo(VideoBackend):
     """Video backend for reading multi-page TIFF stacks.
 

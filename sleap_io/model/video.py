@@ -19,11 +19,14 @@ from sleap_io.io import _remote
 from sleap_io.io._video_index import FRAME_TIMESTAMP_MODES
 from sleap_io.io.utils import is_file_accessible
 from sleap_io.io.video_reading import (
+    CropVideoBackend,
     HDF5Video,
     ImageVideo,
     MediaVideo,
     TiffVideo,
     VideoBackend,
+    _resolve_frame_timestamps,
+    _restore_fields,
 )
 from sleap_io.io.video_writing import VideoWriter
 from sleap_io.transform.points import crop_points, uncrop_points
@@ -107,6 +110,34 @@ def _resolve_crop_rect(
     return x1, y1, x2, y2
 
 
+def _uncropped(backend: VideoBackend | None) -> VideoBackend | None:
+    """Return the backend that decodes the frames of `backend`, inside any crop."""
+    while isinstance(backend, CropVideoBackend):
+        backend = backend.inner
+    return backend
+
+
+def _backend_frame_timestamps(backend: VideoBackend | None) -> str | None:
+    """Return the `frame_timestamps` chosen for a backend.
+
+    Returns None if it was given none, so it uses the process-wide default.
+    """
+    backend = _uncropped(backend)
+    if getattr(backend, "_frame_timestamps_chosen", False) is True:
+        return backend.frame_timestamps
+    return None
+
+
+def _adopt_frame_timestamps(
+    video: "Video", attribute: attrs.Attribute, backend: VideoBackend | None
+) -> VideoBackend | None:
+    """Take over the `frame_timestamps` chosen for a backend set on a video."""
+    mode = _backend_frame_timestamps(backend)
+    if mode is not None:
+        video.frame_timestamps = mode
+    return backend
+
+
 @attrs.define(eq=False)
 class Video:
     """`Video` class used by sleap to represent videos and data associated with them.
@@ -141,7 +172,9 @@ class Video:
             (the default) uses the default set with `set_default_frame_timestamps`
             each time the video is opened. Any other value is kept when the video is
             opened again, copied or pickled, but is not saved in labels files. Setting
-            it on an open video takes effect when it is next opened.
+            it on an open video takes effect when it is next opened, and setting it
+            to `None` goes back to the default. A pickled video takes the default in
+            use with it.
         _exists_cache: Per-instance TTL cache for the result of `exists()` when the
             `filename` is a remote URL. Keyed by `(filename, dataset)` and storing
             `(exists_bool, monotonic_timestamp)`. This avoids issuing a network probe
@@ -181,7 +214,9 @@ class Video:
     """
 
     filename: str | list[str]
-    backend: VideoBackend | None = None
+    backend: VideoBackend | None = attrs.field(
+        default=None, on_setattr=_adopt_frame_timestamps
+    )
     backend_metadata: dict[str, any] = attrs.field(factory=dict)
     source_video: "Video | None" = None
     open_backend: bool = True
@@ -246,6 +281,8 @@ class Video:
 
     def __attrs_post_init__(self):
         """Post init syntactic sugar."""
+        if self.frame_timestamps is None:
+            self.frame_timestamps = _backend_frame_timestamps(self.backend)
         if self.open_backend and self.backend is None and self.exists():
             try:
                 self.open()
@@ -262,7 +299,7 @@ class Video:
         backend_metadata = self.backend_metadata.copy()
         if self.is_open:
             # Reading the shape can open a reader: don't leave one behind.
-            inner = self._uncropped_backend()
+            inner = _uncropped(self.backend)
             had_reader = getattr(inner, "_open_reader", None) is not None
             backend_metadata.update(self._metadata_from_backend())
             if not had_reader:
@@ -274,41 +311,40 @@ class Video:
             backend_metadata=backend_metadata,
             source_video=self.source_video,
             open_backend=self.open_backend,
-            frame_timestamps=self._chosen_frame_timestamps(),
+            frame_timestamps=self.frame_timestamps,
         )
 
         memo[id(self)] = new_video
 
         return new_video
 
-    def _uncropped_backend(self) -> VideoBackend | None:
-        """Return the backend that decodes the frames, inside any crop."""
-        from sleap_io.io.video_reading import CropVideoBackend
+    def __getstate__(self) -> dict[str, Any]:
+        """Return state for pickling, with how frames are found settled.
 
-        backend = self.backend
-        while isinstance(backend, CropVideoBackend):
-            backend = backend.inner
-        return backend
-
-    def _chosen_frame_timestamps(self) -> str | None:
-        """Return the `frame_timestamps` chosen for this video or its backend.
-
-        Returns None if neither was given one, so the process-wide default applies.
+        The process-wide default of `frame_timestamps` may differ where the video is
+        unpickled (a worker process starts without it), so the one in use here goes
+        with the video.
         """
-        if self.frame_timestamps is not None:
-            return self.frame_timestamps
-        backend = self._uncropped_backend()
-        if getattr(backend, "_frame_timestamps_chosen", False):
-            return backend.frame_timestamps
-        return None
+        state = {a.name: getattr(self, a.name) for a in attrs.fields(type(self))}
+        if state["frame_timestamps"] is None:
+            backend = _uncropped(self.backend)
+            in_use = None
+            if not getattr(backend, "_frame_timestamps_chosen", True):
+                in_use = backend.frame_timestamps
+            state["frame_timestamps"] = _resolve_frame_timestamps(in_use)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore state from pickling, also of an earlier version."""
+        _restore_fields(self, state)
+        if "frame_timestamps" not in state:
+            self.frame_timestamps = _backend_frame_timestamps(self.backend)
 
     def _metadata_from_backend(self) -> dict[str, Any]:
         """Return what `backend_metadata` should remember of the current backend.
 
         Values after one that cannot be read (a shape, say) are left out.
         """
-        from sleap_io.io.video_reading import CropVideoBackend
-
         metadata = {}
         try:
             for name in ("dataset", "grayscale", "shape", "fps"):
@@ -456,7 +492,7 @@ class Video:
             backend=cropped_backend,
             source_video=self,
             open_backend=self.open_backend,
-            frame_timestamps=self._chosen_frame_timestamps(),
+            frame_timestamps=self.frame_timestamps,
         )
 
         x1, y1, x2, y2 = cropped_backend.crop
@@ -1092,7 +1128,6 @@ class Video:
             # Try to remember values from previous backend if available and not
             # specified.
             self.backend_metadata.update(self._metadata_from_backend())
-            self.frame_timestamps = self._chosen_frame_timestamps()
 
             # Deterministically release the backend's open handles (the cached
             # reader and, for a remote HDF5Video, the fsspec URL file-like)

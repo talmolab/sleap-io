@@ -205,7 +205,7 @@ sio.set_default_frame_timestamps("off")   # find frames by frame rate, as before
 sio.set_default_frame_timestamps(None)    # back to "auto"
 ```
 
-A choice made for one video (here, with `video.open(frame_timestamps=...)`, or by setting `video.frame_timestamps`) wins over the default and is kept when the video is reopened, copied or pickled, or its plugin changes. The option is not saved with labels files, so videos loaded from one start with the default.
+A choice made for one video (here, with `video.open(frame_timestamps=...)`, or by setting `video.frame_timestamps`) wins over the default and is kept when the video is reopened, copied or pickled, or its plugin changes. To undo it, set `video.frame_timestamps = None` and call `video.open()`. A video without its own choice is pickled with the default in use, so it reads the same frames in worker processes. The option is not saved with labels files, so videos loaded from one start with the default.
 
 The timestamps are checked against what FFmpeg reads at the start, middle and end of the video, and not used if they differ or the index cannot be read; frames are then found from the frame rate. They are cached per file for the rest of the session and kept when a video is pickled. AVI files (which store no timestamps) and videos opened from a URL are never read this way.
 

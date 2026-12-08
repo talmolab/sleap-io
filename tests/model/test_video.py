@@ -4,10 +4,12 @@ import copy
 import pickle
 from pathlib import Path
 
+import attrs
 import imageio.v3 as iio
 import numpy as np
 import pytest
 
+import sleap_io as sio
 from sleap_io import Video
 from sleap_io.io.slp import video_to_dict
 from sleap_io.io.video_reading import (
@@ -15,6 +17,7 @@ from sleap_io.io.video_reading import (
     HDF5Video,
     ImageVideo,
     MediaVideo,
+    TiffVideo,
 )
 from sleap_io.model.video import _resolve_crop_rect
 from sleap_io.transform.frame import crop_frame
@@ -1741,3 +1744,148 @@ def test_video_tiff_format_survives(tmp_path):
     video.close()
     video.open()
     assert video.shape == (6, 20, 32, 1)
+
+
+def _unpickled(cls, state: dict):
+    """Return an instance of `cls` as unpickling `state` makes it."""
+    instance = cls.__new__(cls)
+    instance.__setstate__(state)
+    return instance
+
+
+# The fields of the backends and videos that earlier versions pickled.
+_OLD_BACKEND_FIELDS = (
+    "filename",
+    "grayscale",
+    "keep_open",
+    "_cached_shape",
+    "_open_reader",
+    "_fps",
+    "plugin",
+)
+_OLD_VIDEO_FIELDS = (
+    "filename",
+    "backend",
+    "backend_metadata",
+    "source_video",
+    "open_backend",
+    "_exists_cache",
+    "_url_headers",
+    "_url_stream_mode",
+)
+
+
+@pytest.mark.parametrize("frame_timestamps", [None, "auto", "off"])
+def test_video_unpickle_earlier_version(
+    centered_pair_low_quality_path, frame_timestamps
+):
+    """Videos pickled before `Video.frame_timestamps` existed still work.
+
+    0.9 and 0.10.0a1 backends have no `frame_timestamps` either.
+    """
+    path = centered_pair_low_quality_path
+    state = dict.fromkeys(_OLD_BACKEND_FIELDS)
+    state.update(filename=path, grayscale=True, keep_open=True, plugin="opencv")
+    if frame_timestamps is not None:
+        state.update(
+            frame_timestamps=frame_timestamps, _frame_ts=None, _frame_ts_checked=False
+        )
+    backend = _unpickled(MediaVideo, state)
+    assert backend.frame_timestamps == (frame_timestamps or "auto")
+    out = np.zeros((2, 384, 384, 1), dtype=np.uint8)
+    assert backend.read_batch_into([0, 5], out).any()
+
+    for old_backend in (backend, None):
+        state = dict.fromkeys(_OLD_VIDEO_FIELDS)
+        state.update(
+            filename=path,
+            backend=old_backend,
+            backend_metadata={},
+            open_backend=True,
+            _exists_cache={},
+            _url_stream_mode="blockcache",
+        )
+        video = _unpickled(Video, state)
+        kept = "off" if frame_timestamps == "off" and old_backend else None
+        assert video.frame_timestamps == kept
+        assert copy.deepcopy(video).frame_timestamps == kept
+        video.close()
+        video.open()
+        assert video.backend.frame_timestamps == (kept or "auto")
+        assert pickle.loads(pickle.dumps(video))[3].shape == (384, 384, 1)
+        video.close()
+
+
+@pytest.mark.parametrize("cls", [Video, MediaVideo, TiffVideo, ImageVideo, HDF5Video])
+def test_video_unpickle_fills_missing_fields(cls):
+    """Every field with a default is set, whatever was pickled."""
+    required = {"filename": "a.mp4"}
+    restored = _unpickled(cls, dict(required))
+    for field in attrs.fields(cls):
+        getattr(restored, field.name)
+    # Not shared between objects.
+    if cls is Video:
+        assert restored.backend_metadata == {}
+        assert (
+            restored.backend_metadata
+            is not _unpickled(cls, dict(required)).backend_metadata
+        )
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav", "FFMPEG"])
+def test_video_pickle_with_open_reader(centered_pair_low_quality_path, plugin):
+    """A video can be pickled after reading from it; its reader is left out."""
+    video = Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+    frame = video[3]
+    restored = pickle.loads(pickle.dumps(video))
+    assert restored.backend._open_reader is None
+    assert video.backend._open_reader is not None
+    np.testing.assert_array_equal(restored[3], frame)
+    for v in (video, restored):
+        v.close()
+
+
+def test_video_pickle_takes_default_frame_timestamps(centered_pair_low_quality_path):
+    """A video is unpickled with the default where it was pickled (spawned workers)."""
+    path = centered_pair_low_quality_path
+    opened_before = Video.from_filename(path, plugin="opencv")
+    try:
+        sio.set_default_frame_timestamps("off")
+        video = Video.from_filename(path, plugin="opencv")
+        closed = Video(path, open_backend=False)
+        pickled = [pickle.dumps(v) for v in (video, closed, opened_before)]
+        # The originals still follow the default.
+        for v in (video, closed, opened_before):
+            assert v.frame_timestamps is None
+    finally:
+        sio.set_default_frame_timestamps(None)
+
+    restored = [pickle.loads(p) for p in pickled]
+    # One that was already open keeps reading as it did.
+    for v, mode in zip(restored, ["off", "off", "auto"]):
+        v.close()
+        v.open()
+        assert v.backend.frame_timestamps == mode
+        v.close()
+    video.open()
+    assert video.backend.frame_timestamps == "auto"
+
+
+def test_video_frame_timestamps_reset(centered_pair_low_quality_path):
+    """Setting `frame_timestamps` to None goes back to the default."""
+    path = centered_pair_low_quality_path
+    video = Video.from_filename(path, plugin="opencv", frame_timestamps="off")
+    video.frame_timestamps = None
+    assert copy.deepcopy(video).backend.frame_timestamps == "auto"
+    assert pickle.loads(pickle.dumps(video)).frame_timestamps == "auto"
+    video.open()
+    assert video.frame_timestamps is None
+    assert video.backend.frame_timestamps == "auto"
+
+    # The choice of a backend set on the video is taken over.
+    video.backend = MediaVideo(path, plugin="opencv", frame_timestamps="scan")
+    assert video.frame_timestamps == "scan"
+    video.frame_timestamps = None
+    video.close()
+    video.open()
+    assert video.backend.frame_timestamps == "auto"

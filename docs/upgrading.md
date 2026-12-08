@@ -68,7 +68,7 @@ import sleap_io as sio
 sio.set_default_frame_timestamps("off")
 ```
 
-It holds for the current process, so run it in worker processes too if they start fresh. For one video, pass `frame_timestamps="off"` to `sio.load_video`, or call `video.open(frame_timestamps="off")`; the choice is kept when that video is reopened, copied or pickled. It is not saved in labels files, so make it again after loading one.
+It holds for the current process. Videos sent from it to worker processes (data loaders, `multiprocessing`) keep reading as they do here, but a worker that loads labels or videos itself needs the same line. For one video, pass `frame_timestamps="off"` to `sio.load_video`, or call `video.open(frame_timestamps="off")`; the choice is kept when that video is reopened, copied or pickled. It is not saved in labels files, so make it again after loading one.
 
 `"off"` does not undo fixes to the `pyav` plugin itself, which 0.10.0a2 also has: jumping to frames in open-GOP video (the x265 default) and in AVI files with B-frames now lands on the right ones, and the first frame of a video whose grayscale is detected can differ by a level or two.
 
