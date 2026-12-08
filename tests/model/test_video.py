@@ -1,12 +1,14 @@
 """Tests for methods in the sleap_io.model.video file."""
 
 import copy
+import pickle
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from sleap_io import Video
+from sleap_io.io.slp import video_to_dict
 from sleap_io.io.video_reading import (
     CropVideoBackend,
     HDF5Video,
@@ -385,7 +387,7 @@ def test_video_from_filename_plugin_survives_copy_and_reopen(
 
     video_copy = copy.deepcopy(video)
     assert video_copy.backend.plugin == expected
-    # The original is closed and reopened by deepcopy.
+    # The original is left as it was by deepcopy.
     assert video.backend.plugin == expected
 
     video.close()
@@ -1646,3 +1648,83 @@ def test_apply_crop_custom_fps(small_robot_path, tmp_path):
     baked = c.apply_crop(out, fps=30.0)
 
     assert baked.fps == 30.0
+
+
+def test_video_frame_timestamps_survive(centered_pair_low_quality_path):
+    """A chosen `frame_timestamps` is kept on reopen, copy, plugin change, pickle."""
+    path = centered_pair_low_quality_path
+    video = Video.from_filename(path, plugin="opencv", frame_timestamps="off")
+    assert video.frame_timestamps == "off"
+    assert copy.deepcopy(video).backend.frame_timestamps == "off"
+    assert pickle.loads(pickle.dumps(video)).backend.frame_timestamps == "off"
+
+    video.open()
+    assert video.backend.frame_timestamps == "off"
+    video.set_video_plugin("FFMPEG")
+    assert video.backend.frame_timestamps == "off"
+    video.replace_filename(path)
+    assert video.backend.frame_timestamps == "off"
+    assert video.crop((0, 0, 32, 32)).frame_timestamps == "off"
+
+    video.close()
+    assert copy.deepcopy(video).backend.frame_timestamps == "off"
+    restored = pickle.loads(pickle.dumps(video))
+    assert restored.backend is None
+    restored.open()
+    assert restored.backend.frame_timestamps == "off"
+
+    # It is not written to labels files, whether the video is open or not.
+    assert "frame_timestamps" not in video.backend_metadata
+    assert "frame_timestamps" not in video_to_dict(video)["backend"]
+    video.open(frame_timestamps="scan")
+    assert video.backend.frame_timestamps == video.frame_timestamps == "scan"
+    assert "frame_timestamps" not in video_to_dict(video)["backend"]
+
+    with pytest.raises(ValueError):
+        video.open(frame_timestamps="always")
+    assert video.is_open
+    for v in (video, restored):
+        v.close()
+
+
+def test_video_frame_timestamps_from_backend(centered_pair_low_quality_path):
+    """The choice made for a backend is kept, also inside a crop."""
+    path = centered_pair_low_quality_path
+    backend = MediaVideo(path, plugin="opencv", frame_timestamps="off")
+    video = Video(path, backend=backend)
+    cropped = video.crop((0, 0, 32, 32), share_decode=False)
+    for v in (copy.deepcopy(video), copy.deepcopy(cropped)):
+        assert v.frame_timestamps == "off"
+    cropped.open()
+    assert cropped.backend.inner.frame_timestamps == "off"
+    video.close()
+    video.open()
+    assert video.backend.frame_timestamps == "off"
+
+    # The default is not a choice: it is looked up each time.
+    default = Video.from_filename(path, plugin="opencv")
+    default.open()
+    assert default.frame_timestamps is None
+
+
+def test_video_deepcopy_leaves_original(centered_pair_low_quality_path):
+    """Copying a video does not close, reopen or change the original."""
+    video = Video.from_filename(
+        centered_pair_low_quality_path, plugin="opencv", frame_timestamps="off"
+    )
+    backend = video.backend
+    metadata = dict(video.backend_metadata)
+    video_copy = copy.deepcopy(video)
+    assert video.backend is backend
+    assert video.backend_metadata == metadata
+    assert video.frame_timestamps == "off"
+    assert backend._open_reader is None  # No reader left open by the copy.
+    assert video_copy.backend is not backend
+    assert video_copy.backend_metadata["shape"] == video.shape
+
+    # A reader that is already open stays open.
+    video[0]
+    reader = backend._open_reader
+    copy.deepcopy(video)
+    assert backend._open_reader is reader
+    np.testing.assert_array_equal(video[3], video_copy[3])

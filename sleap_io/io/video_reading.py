@@ -568,6 +568,62 @@ def get_default_video_plugin() -> str | None:
     return _default_video_plugin
 
 
+# Global default for when to read the timestamp of every frame
+_default_frame_timestamps: str | None = None
+
+
+def set_default_frame_timestamps(mode: str | None) -> None:
+    """Set the default `frame_timestamps` for all subsequently opened videos.
+
+    This decides how frames are found in videos whose frames are not evenly spaced
+    in time (variable frame rate). It applies to this process only, and to videos
+    for which no `frame_timestamps` was chosen: one passed to `load_video`,
+    `Video.from_filename`, `Video.open` or a backend always wins. A video that is
+    already open keeps reading as it does until it is opened again.
+
+    Args:
+        mode: One of "auto", "scan" or "off" (see `MediaVideo`). "off" finds frames
+            from the frame rate, as sleap-io did before 0.10.0a2. If None, clears
+            the preference, which restores "auto".
+
+    Raises:
+        ValueError: If `mode` is not one of the above.
+
+    Examples:
+        >>> from sleap_io.io.video_reading import set_default_frame_timestamps
+        >>> set_default_frame_timestamps("off")
+        >>> set_default_frame_timestamps(None)  # Clear preference
+    """
+    global _default_frame_timestamps
+    if mode is not None and mode not in FRAME_TIMESTAMP_MODES:
+        raise ValueError(
+            f"frame_timestamps must be one of {FRAME_TIMESTAMP_MODES}, got {mode!r}."
+        )
+    _default_frame_timestamps = mode
+
+
+def get_default_frame_timestamps() -> str | None:
+    """Get the current default `frame_timestamps`.
+
+    Returns:
+        The current default ("auto", "scan" or "off"), or None if not set, in which
+        case videos are opened with "auto".
+
+    Examples:
+        >>> from sleap_io.io.video_reading import get_default_frame_timestamps
+        >>> get_default_frame_timestamps()
+        None
+    """
+    return _default_frame_timestamps
+
+
+def _resolve_frame_timestamps(mode: str | None) -> str:
+    """Return `mode`, or the process-wide default if it is None."""
+    if mode is not None:
+        return mode
+    return _default_frame_timestamps or "auto"
+
+
 # Global default image plugin for encoding/decoding embedded images
 _default_image_plugin: str | None = None
 
@@ -1084,6 +1140,13 @@ class VideoBackend:
                 - For MediaVideo: plugin (str): Video plugin to use. One of "opencv",
                   "FFMPEG", or "pyav". Also accepts aliases (case-insensitive).
                   If None, uses global default if set, otherwise auto-detects.
+                  frame_timestamps (str): When to read the timestamp of every frame.
+                  One of "auto", "scan" or "off". If None, uses the default set with
+                  `set_default_frame_timestamps`, otherwise "auto".
+                - For TiffVideo: format (str): Layout of the stack. One of
+                  "multi_page", "THW", "HWT", "THWC" or "CHWT". If None, detected
+                  from the pages and shape of the file, which cannot tell "THW" from
+                  "HWT" when the frames are not square.
                 - For HDF5Video: input_format (str), frame_map (dict),
                   source_filename (str),
                   source_inds (np.ndarray), image_format (str). See HDF5Video for
@@ -1584,12 +1647,21 @@ class MediaVideo(VideoBackend):
             them for MKV and WebM, which have no such index: the header of every
             frame is read (about 1% of a large file, about 2 s per hour of video
             on an SSD), which also makes their frame counts exact. `"off"` never
-            reads them: frames are found from the frame rate.
+            reads them: frames are found from the frame rate. If `None`, uses the
+            default set with `set_default_frame_timestamps`, else `"auto"`.
     """
 
     plugin: str = attrs.field()
-    frame_timestamps: str = attrs.field(
-        default="auto", validator=attrs.validators.in_(FRAME_TIMESTAMP_MODES)
+    frame_timestamps: str | None = attrs.field(
+        default=None,
+        validator=attrs.validators.optional(
+            attrs.validators.in_(FRAME_TIMESTAMP_MODES)
+        ),
+    )
+    # Whether `frame_timestamps` was chosen for this video (not the default), so that
+    # `Video` keeps it when it opens the video again.
+    _frame_timestamps_chosen: bool = attrs.field(
+        default=False, init=False, repr=False, eq=False
     )
     _frame_ts: _FrameTimestamps | None = attrs.field(
         default=None, init=False, repr=False, eq=False
@@ -1606,6 +1678,11 @@ class MediaVideo(VideoBackend):
         object.__setattr__(self, attribute.name, normalized)
 
     EXTS = ("mp4", "avi", "mov", "mj2", "mkv")
+
+    def __attrs_post_init__(self) -> None:
+        """Settle `frame_timestamps`, so a later change of default does not alter it."""
+        self._frame_timestamps_chosen = self.frame_timestamps is not None
+        self.frame_timestamps = _resolve_frame_timestamps(self.frame_timestamps)
 
     def _timestamps(self) -> _FrameTimestamps | None:
         """Timestamps of every frame, if `frame_timestamps` calls for them.

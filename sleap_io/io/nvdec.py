@@ -369,6 +369,7 @@ class NVDECVideoReader:
         frame_timestamps: When to read the timestamp of every frame, to find
             frames exactly in variable frame rate video: ``"auto"``, ``"scan"`` or
             ``"off"``, as for :class:`~sleap_io.io.video_reading.MediaVideo`.
+            ``None`` uses the process-wide default.
     """
 
     def __init__(
@@ -380,7 +381,7 @@ class NVDECVideoReader:
         use_nvdec: bool | None = None,
         strict: bool = False,
         cuda_stream: int | None = None,
-        frame_timestamps: str = "auto",
+        frame_timestamps: str | None = None,
     ) -> None:
         """Initialize the video reader with optional hardware NVDEC decoding."""
         self.filename: str = (
@@ -402,9 +403,10 @@ class NVDECVideoReader:
         # Timestamps of every frame, for videos whose frames may not be evenly
         # spaced in time (and MKV, whose header has no frame count).
         from sleap_io.io._video_index import frame_timestamps as read_timestamps
+        from sleap_io.io.video_reading import _resolve_frame_timestamps
 
-        self.frame_timestamps: str = frame_timestamps
-        self._timestamps = read_timestamps(self.filename, mode=frame_timestamps)
+        self.frame_timestamps: str = _resolve_frame_timestamps(frame_timestamps)
+        self._timestamps = read_timestamps(self.filename, mode=self.frame_timestamps)
         if self._timestamps is not None:
             self._num_frames_hint = len(self._timestamps)
         # The container stores a frame count (it is not an estimate).
@@ -499,6 +501,7 @@ class NVDECVideoReader:
             self.filename,
             grayscale=self.grayscale,
             keep_open=False,
+            frame_timestamps=self.frame_timestamps,
             **({"plugin": plugin} if plugin is not None else {}),
         )
         self._num_frames_hint = int(mv.num_frames)  # pragma: no cover

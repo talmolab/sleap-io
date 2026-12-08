@@ -33,6 +33,8 @@ from sleap_io.io.video_reading import (
     _frame_timestamps,
     _has_tiff_orientation,
     _probe_video_codec,
+    get_default_frame_timestamps,
+    set_default_frame_timestamps,
 )
 from sleap_io.transform.frame import crop_frame
 from tests.fixtures.videos import (
@@ -4188,3 +4190,43 @@ def test_media_video_vfr_pickle_keeps_timestamps(vfr_video_path):
         clone.close()
     finally:
         backend.close()
+
+
+@pytest.fixture
+def reset_default_frame_timestamps():
+    """Clear the process-wide default of `frame_timestamps` after the test."""
+    yield
+    set_default_frame_timestamps(None)
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_default_frame_timestamps(tmp_path, plugin, reset_default_frame_timestamps):
+    """The process-wide default applies unless `frame_timestamps` is passed."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    path = write_marker_video(tmp_path / "vfr.mp4", vfr_pts_ms())
+    assert get_default_frame_timestamps() is None
+    opened_before = sio.load_video(path, plugin=plugin)
+    assert opened_before.backend.frame_timestamps == "auto"
+
+    set_default_frame_timestamps("off")
+    assert get_default_frame_timestamps() == "off"
+    video = sio.load_video(path, plugin=plugin)
+    assert video.backend.frame_timestamps == "off"
+    assert video.backend._timestamps() is None
+    explicit = sio.load_video(path, plugin=plugin, frame_timestamps="auto")
+    assert len(explicit.backend._timestamps()) == VFR_VIDEO_FRAMES
+    reader = sio.NVDECVideoReader(path, use_nvdec=False)
+    assert reader.frame_timestamps == "off"
+    assert reader._timestamps is None
+    reader.close()
+
+    # An open video keeps reading as it did until it is opened again.
+    assert opened_before.backend.frame_timestamps == "auto"
+    opened_before.open()
+    assert opened_before.backend.frame_timestamps == "off"
+
+    set_default_frame_timestamps(None)
+    assert MediaVideo(path, plugin=plugin).frame_timestamps == "auto"
+    with pytest.raises(ValueError, match="frame_timestamps"):
+        set_default_frame_timestamps("always")
