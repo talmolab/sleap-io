@@ -72,6 +72,9 @@ unset.
   tool imports a legacy folder, leaves a link at a legacy name, or uses a legacy
   folder in place of its own.
 - A folder's own variable has the same effect for that folder.
+- If `$SLEAP_HOME` is set and something that is not a folder blocks
+  `$SLEAP_HOME/<name>`, the tool still resolves to `$SLEAP_HOME/<name>` and fails
+  with a clear error naming the blocker, never falling back to a legacy folder.
 
 **Permissions.** On macOS and Linux:
 
