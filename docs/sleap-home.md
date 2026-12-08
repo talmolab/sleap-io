@@ -41,9 +41,16 @@ created on disk.
 | `LEGACY_DIR_NAMES` | `connect`: `.sleap-connect`, `.sleap-rtc`; `app`: `.sleap-app` |
 | `FOLDER_ENVS` | `models`: `SLEAP_NN_MODEL_CACHE`; `connect`: `SLEAP_CONNECT_HOME`, `SLEAP_RTC_HOME` |
 
-Copies of this table live in sleap-connect (`sleap_connect/home.py`) and in the
-desktop app (`src-tauri/src/sleap_home.rs`). Changing the layout means bumping
-`LAYOUT_VERSION` and updating every copy in the same release.
+These values are copied by hand, so nothing updates the copies automatically.
+Changing the layout means bumping `LAYOUT_VERSION` and updating every copy in the
+same release:
+
+- sleap-connect: `sleap_connect/home.py` and the exclusion list in
+  `sleap_connect/protocol_v1/security.py`.
+- The desktop app: `src-tauri/src/sleap_home.rs`, and the exclusion lists in
+  `src-tauri/src/managed_worker.rs`, `src-tauri/capabilities/default.json` and
+  `src/stores/managedWorkerStore.ts`.
+- sleap-nn (root and `models` only): `sleap_nn/model_sources.py`.
 
 ## Rules
 
@@ -58,25 +65,47 @@ rewritten or deleted, and the new tools never write files at the top level of
 next to them changes nothing for the new tools.
 
 **Overrides.** The most specific override wins: a folder's own variable (see
-`FOLDER_ENVS`), then `$SLEAP_HOME`, then `~/.sleap`. A tool never imports old
-folders while an override is set; an override is a deliberate choice, often a
-temporary folder in tests or on a cluster.
+`FOLDER_ENVS`), then `$SLEAP_HOME`, then `~/.sleap`. A blank variable counts as
+unset.
 
-**Permissions.** The root is created with default permissions (it holds nothing
-secret). The sensitive folders are owner-only (`0700`) and their key and token
-files `0600`; tools re-apply this every start, including right after an import.
+- `$SLEAP_HOME` counts as an override, whatever its value: while it is set, no
+  tool imports a legacy folder, leaves a link at a legacy name, or uses a legacy
+  folder in place of its own.
+- A folder's own variable has the same effect for that folder.
+
+**Permissions.** On macOS and Linux:
+
+- `connect/` and `app/` are owner-only (`0700`), wherever an override puts them.
+- Key and token files inside them are `0600`.
+- The root, `models/` and `io/` get default permissions; they hold nothing secret.
+- Tools re-apply the owner-only modes on every start, including right after an
+  import, and never change the permissions of a root that already exists.
+
+On Windows, tools set no permissions and rely on those of the user's profile.
 
 **Sensitive paths.** `connect/` and `app/` (wherever overrides put them, and
 under their legacy names) are excluded from everything a paired device, a job or
 the app's WebView can reach. The whole of `~/.sleap` is *not* excluded: the model
 cache holds nothing secret and jobs on a worker legitimately read and fill it.
-[`sensitive_paths()`][sleap_io.home.sensitive_paths] lists the paths.
+[`sensitive_paths()`][sleap_io.home.sensitive_paths] lists the paths, including
+`connect/` and `app/` in `$SLEAP_HOME` and `~/.sleap` when an override points
+elsewhere, since an earlier run may have left secrets there.
+
+**SLEAP Share credentials.** The two clients keep their tokens apart:
+
+- The desktop app keeps its token in `app/sleap-share.json`, so all the rules for
+  `app/` cover it.
+- The `sleap-share` Python client keeps its token outside the SLEAP folder: in the
+  system keyring, or else in a `credentials` file in the operating system's config
+  folder for `sleap-share` (on Linux, `~/.config/sleap-share/`). `$SLEAP_HOME` does
+  not move it and `sensitive_paths()` does not list it.
 
 ## Importing the old folders
 
 Before this layout, sleap-connect used `~/.sleap-connect` (earlier
 `~/.sleap-rtc`) and the desktop app `~/.sleap-app`. Each tool imports its own old
-folder the first time it runs, with these rules:
+folder the first time it runs with no override set, following the rules below.
+While an override is set, none of them apply (see [Rules](#rules)).
 
 1. If the destination (`~/.sleap/<name>`) exists as a folder, or as a link to
    one, it wins. Old folders are left as they are; nothing is merged or
@@ -84,7 +113,9 @@ folder the first time it runs, with these rules:
 2. If something else is at a name the layout needs (a file or a broken link at
    `~/.sleap/<name>`, or a file at `~/.sleap`), it is left alone, the tool keeps
    using its old folder (or the old name, for a fresh install) and says so.
-3. The source is the newest legacy folder that is a real folder (not a link).
+3. The source is the newest legacy folder that is a real folder. A folder that is
+   itself a link (a symlink, or a directory junction on Windows) is never a
+   source: it is left alone and skipped as if it did not exist.
 4. sleap-connect does not move its folder while a worker started from it is
    still running; it keeps using the old folder until that worker stops.
 5. The move is a single rename within one file system, so an interruption leaves

@@ -4,8 +4,8 @@ This module is the written source of truth for where the SLEAP tools keep their
 per-user state. sleap-io itself stores nothing there (its remote cache is opt-in
 and lives wherever `cache_storage=` points), but it is the lowest layer of the
 stack, so the layout is defined here and documented in `docs/sleap-home.md`.
-sleap-connect (Python, no sleap-io dependency) and sleap-app (Rust) keep their
-own copies of these constants and test them against the table in that page.
+sleap-connect (Python, no sleap-io dependency), sleap-app (Rust) and sleap-nn keep
+hand-made copies of these constants; that page lists where.
 
 Layout (`LAYOUT_VERSION` 1):
 
@@ -31,7 +31,8 @@ Attributes:
         list. They must be created owner-only and never be shared with a paired
         device, exposed to a job or reachable from the app's WebView.
     LEGACY_DIR_NAMES: Per-user folders each tool used before this layout, newest
-        first. A tool imports the first one that exists the first time it runs.
+        first. A tool imports the first one that is a real folder (not a link) the
+        first time it runs with no override set.
     FOLDER_ENVS: Environment variables that point one folder somewhere else
         (most specific override; wins over `ROOT_ENV`), newest name first.
 """
