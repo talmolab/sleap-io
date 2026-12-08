@@ -379,9 +379,9 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             for k, idx in enumerate(inds):
                 if idx < 0:
                     raise IndexError(f"Frame index {idx} out of range.")
-                if idx != self._next_idx:
-                    self._seek(idx, constant_framerate=constant_framerate)
                 try:
+                    if idx != self._next_idx:
+                        self._seek(idx, constant_framerate=constant_framerate)
                     frame = next(self._decoder)
                 except StopIteration as exc:
                     raise IndexError(f"Failed to read frame index {idx}.") from exc
@@ -1026,6 +1026,9 @@ class VideoBackend:
     _cached_shape: tuple[int, int, int, int] | None = None
     _open_reader: object | None = None
     _fps: float | None = None
+    _cached_num_frames: int | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
 
     @property
     def fps(self) -> float | None:
@@ -1526,6 +1529,28 @@ class VideoBackend:
 
         return imgs
 
+    def _check_frame_inds(self, frame_inds: list) -> None:
+        """Raise if any of `frame_inds` is not a frame of the video.
+
+        No frame is read, unless the backend needs to in order to count them. The
+        count is kept, since backends may open the file again for it.
+
+        Args:
+            frame_inds: Frame indices to check.
+
+        Raises:
+            IndexError: If any index is negative or past the last frame.
+        """
+        if self._cached_num_frames is None:
+            self._cached_num_frames = (
+                self._cached_shape[0]
+                if self._cached_shape is not None
+                else self.num_frames
+            )
+        for frame_idx in frame_inds:
+            if not 0 <= frame_idx < self._cached_num_frames:
+                raise IndexError(f"Frame index {frame_idx} out of range.")
+
     def read_batch(self, frame_inds) -> np.ndarray:
         """Read a batch of frames into a newly allocated `(N, H, W, C)` array.
 
@@ -1546,6 +1571,10 @@ class VideoBackend:
 
         Returns:
             Zero-copy view ``out[:len(frame_inds)]`` populated with the frames.
+
+        Raises:
+            IndexError: If any index is negative or not a frame of the video, before
+                anything is written to ``out``.
         """
         inds = list(frame_inds)
         n = len(inds)
@@ -1560,6 +1589,7 @@ class VideoBackend:
             )
         if n == 0:
             return out[:0]
+        self._check_frame_inds(inds)
 
         imgs = self.get_frames(inds)
         if out.shape[1:] != imgs.shape[1:]:
@@ -2134,6 +2164,13 @@ class MediaVideo(VideoBackend):
 
         Returns:
             Zero-copy view ``out[:len(frame_inds)]``.
+
+        Raises:
+            IndexError: If any index is negative or past the last frame, before
+                anything is written to ``out``. When the number of frames is only an
+                estimate (MKV without `frame_timestamps="scan"`), a frame that is
+                missing from the file is only found when it is read, after earlier
+                ones were written.
         """
         inds = list(frame_inds)
         n = len(inds)
@@ -2148,6 +2185,7 @@ class MediaVideo(VideoBackend):
             )
         if n == 0:
             return out[:0]
+        self._check_frame_inds(inds)
 
         # Auto-detect grayscale on first call without losing sequential position.
         start_k = 0
@@ -2872,6 +2910,15 @@ class HDF5Video(VideoBackend):
             return frame_idx in self.frame_map
         else:
             return frame_idx < len(self)
+
+    def _check_frame_inds(self, frame_inds: list) -> None:
+        """Raise if any of `frame_inds` is not a frame (or embedded frame)."""
+        if not self.frame_map:
+            super(HDF5Video, self)._check_frame_inds(frame_inds)
+            return
+        for frame_idx in frame_inds:
+            if frame_idx not in self.frame_map:
+                raise IndexError(f"Frame index {frame_idx} out of range.")
 
     @_remote._redacting_errors()
     def get_frame_raw_bytes(self, frame_idx: int) -> np.ndarray | None:
@@ -3932,6 +3979,10 @@ class CropVideoBackend(VideoBackend):
             ``True`` if the inner backend contains the index, else ``False``.
         """
         return self.inner.has_frame(frame_idx)
+
+    def _check_frame_inds(self, frame_inds: list) -> None:
+        """Raise if any of `frame_inds` is not a frame (delegates to inner)."""
+        self.inner._check_frame_inds(frame_inds)
 
     @_remote._redacting_errors()
     def read_test_frame(self) -> np.ndarray:

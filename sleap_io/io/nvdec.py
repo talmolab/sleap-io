@@ -409,8 +409,6 @@ class NVDECVideoReader:
         self._timestamps = read_timestamps(self.filename, mode=self.frame_timestamps)
         if self._timestamps is not None:
             self._num_frames_hint = len(self._timestamps)
-        # The container stores a frame count (it is not an estimate).
-        self._num_frames_exact: bool = self._num_frames_hint is not None
 
         self.using_nvdec: bool = False
         self.fallback_reason: str | None = None
@@ -979,12 +977,19 @@ class NVDECVideoReader:
         """Read `frame_inds` directly into preallocated `(>=N, H, W, C)` array `out`.
 
         Returns a zero-copy view ``out[:len(frame_inds)]``.
+
+        Raises:
+            IndexError: If any index is negative or past the last frame, before
+                anything is written to ``out``.
         """
         inds = [int(i) for i in frame_inds]
         n = len(inds)
         self._validate_out_numpy(n, out)
         if n == 0:
             return out[:0]
+        for frame_idx in inds:
+            if not 0 <= frame_idx < self.num_frames:
+                raise IndexError(f"Frame index {frame_idx} out of range.")
 
         if not self.using_nvdec:
             return self._fallback_backend.read_batch_into(inds, out)
@@ -998,19 +1003,7 @@ class NVDECVideoReader:
         """Decode `inds` with NVDEC into `out` (sequential decode, bulk D2H copy)."""
         n = len(inds)
         torch = _import_torch()
-        # Normalize negative indices if any
-        if any(i < 0 for i in inds):
-            total = self.num_frames
-            inds = [total + i if i < 0 else i for i in inds]
-        if any(i < 0 for i in inds):
-            raise IndexError(f"Negative frame index out of range in {inds}.")
-
         unique_sorted = sorted(set(inds))
-        if self._num_frames_exact and unique_sorted[-1] >= self._num_frames_hint:
-            raise IndexError(
-                f"Frame index {unique_sorted[-1]} out of range "
-                f"(the video has {self._num_frames_hint} frames)."
-            )
 
         H, W, C = self.height, self.width, self.channels
         n_unique = len(unique_sorted)

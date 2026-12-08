@@ -779,6 +779,10 @@ class Video:
         On :class:`MediaVideo` with ``plugin="pyav"``, eliminates per-batch
         allocations and 4 KB ``mmap`` page faults (accepting CUDA-pinned host
         buffers from PyTorch).
+
+        Raises:
+            IndexError: If any index is negative or not a frame of the video, before
+                anything is written to `out`.
         """
         self._ensure_open()
         return self.backend.read_batch_into(frame_inds, out)

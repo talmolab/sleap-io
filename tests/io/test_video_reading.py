@@ -4230,3 +4230,42 @@ def test_default_frame_timestamps(tmp_path, plugin, reset_default_frame_timestam
     assert MediaVideo(path, plugin=plugin).frame_timestamps == "auto"
     with pytest.raises(ValueError, match="frame_timestamps"):
         set_default_frame_timestamps("always")
+
+
+@pytest.mark.parametrize("bad", [[0, 2, -1], [0, 2, 100_000]])
+@pytest.mark.parametrize(
+    "fixture_name, plugin",
+    [
+        ("centered_pair_low_quality_path", "opencv"),
+        ("centered_pair_low_quality_path", "pyav"),
+        ("centered_pair_low_quality_path", "FFMPEG"),
+        ("centered_pair_frame_paths", "imageio"),
+        ("multipage_tiff_path", None),
+        ("stacked_tiff_path", None),
+        ("slp_minimal_pkg", None),
+    ],
+)
+@pytest.mark.parametrize("crop", [False, True])
+def test_read_batch_into_out_of_range(request, fixture_name, plugin, bad, crop):
+    """An index out of range raises before any frame is read, on every backend."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    kwargs = {} if plugin is None else {"plugin": plugin}
+    filename = request.getfixturevalue(fixture_name)
+    h, w, c = VideoBackend.from_filename(filename, **kwargs).img_shape
+    backend = VideoBackend.from_filename(filename, **kwargs)
+    if crop:
+        h, w = 32, 32
+        backend = CropVideoBackend.wrap(backend, (0, 0, w, h))
+    if fixture_name == "slp_minimal_pkg":
+        bad = [0 if i == 2 else i for i in bad]
+    out = np.full((len(bad), h, w, c), 7, dtype=np.uint8)
+    try:
+        with pytest.raises(IndexError, match=f"^Frame index {bad[-1]} out of range"):
+            backend.read_batch_into(bad, out)
+        assert (out == 7).all()
+        assert backend.grayscale is None
+        backend.read_batch_into([0], out)
+        assert not (out[0] == 7).all()
+    finally:
+        backend.close()
