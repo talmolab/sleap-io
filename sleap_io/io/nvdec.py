@@ -410,6 +410,8 @@ class NVDECVideoReader:
         self._timestamps = read_timestamps(self.filename, mode=self.frame_timestamps)
         if self._timestamps is not None:
             self._num_frames_hint = len(self._timestamps)
+        # The container stores a frame count (it is not an estimate).
+        self._num_frames_exact: bool = self._num_frames_hint is not None
 
         self.using_nvdec: bool = False
         self.fallback_reason: str | None = None
@@ -981,7 +983,8 @@ class NVDECVideoReader:
 
         Raises:
             IndexError: If any index is negative or past the last frame, before
-                anything is written to ``out``.
+                anything is written to ``out``. When the container stores no frame
+                count (MKV), an index past the end is only found when it is read.
         """
         inds = [int(i) for i in frame_inds]
         n = len(inds)
@@ -989,7 +992,9 @@ class NVDECVideoReader:
         if n == 0:
             return out[:0]
         for frame_idx in inds:
-            if not 0 <= frame_idx < self.num_frames:
+            if frame_idx < 0 or (
+                self._num_frames_exact and frame_idx >= self._num_frames_hint
+            ):
                 raise IndexError(f"Frame index {frame_idx} out of range.")
 
         if not self.using_nvdec:

@@ -4336,3 +4336,46 @@ def test_tiff_explicit_format_narrow_frames(tmp_path):
     backend = VideoBackend.from_filename(path, format="THW", grayscale=True)
     assert backend.shape == (6, 20, 3, 1)
     np.testing.assert_array_equal(backend.get_frame(4)[..., 0], stack[4])
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+@pytest.mark.parametrize("grayscale", [None, True])
+def test_read_batch_into_estimated_num_frames(tmp_path, plugin, grayscale):
+    """Frames past an estimated frame count that is too low can be read."""
+    if plugin == "opencv":
+        pytest.importorskip("cv2")
+    n = 60
+    path = write_marker_video(
+        tmp_path / "e.mkv", [round(i * 1000 / 60) for i in range(n)]
+    )
+    backend = MediaVideo(path, plugin=plugin, grayscale=grayscale)
+    assert backend.num_frames < n  # 60 fps, but the header says 30.
+    c = 1 if backend.detect_grayscale() else 3
+    backend.close()
+
+    backend = MediaVideo(path, plugin=plugin, grayscale=grayscale)
+    reader = sio.NVDECVideoReader(path, use_nvdec=False, grayscale=c == 1)
+    out = np.zeros((n, 96, 128, c), dtype=np.uint8)
+    try:
+        for read_batch_into in (backend.read_batch_into, reader.read_batch_into):
+            out[:] = 0
+            frames = read_batch_into(list(range(n)), out)
+            assert [vfr_marker(f) for f in frames] == list(range(n))
+            with pytest.raises(IndexError, match="^Frame index -1 out of range"):
+                read_batch_into([0, -1], out)
+        if plugin == "pyav":
+            with pytest.raises(IndexError):
+                MediaVideo(path, plugin=plugin, grayscale=grayscale).read_batch_into(
+                    [n + 50], out
+                )
+    finally:
+        backend.close()
+        reader.close()
+
+    # With the timestamps the count is exact, and is checked first.
+    backend = MediaVideo(path, plugin=plugin, frame_timestamps="scan")
+    out[:] = 7
+    with pytest.raises(IndexError, match=f"^Frame index {n} out of range"):
+        backend.read_batch_into([0, n], out)
+    assert (out == 7).all()
+    backend.close()

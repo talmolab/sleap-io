@@ -1029,9 +1029,6 @@ class VideoBackend:
     _cached_shape: tuple[int, int, int, int] | None = None
     _open_reader: object | None = None
     _fps: float | None = None
-    _cached_num_frames: int | None = attrs.field(
-        default=None, init=False, repr=False, eq=False
-    )
 
     @property
     def fps(self) -> float | None:
@@ -1544,24 +1541,25 @@ class VideoBackend:
     def _check_frame_inds(self, frame_inds: list) -> None:
         """Raise if any of `frame_inds` is not a frame of the video.
 
-        No frame is read, unless the backend needs to in order to count them. The
-        count is kept, since backends may open the file again for it.
+        No frame is read, unless the backend needs to in order to count them.
 
         Args:
             frame_inds: Frame indices to check.
 
         Raises:
-            IndexError: If any index is negative or past the last frame.
+            IndexError: If any index is negative, or past the last frame when the
+                number of frames is known exactly.
         """
-        if self._cached_num_frames is None:
-            self._cached_num_frames = (
-                self._cached_shape[0]
-                if self._cached_shape is not None
-                else self.num_frames
-            )
+        n_frames = self._exact_num_frames()
         for frame_idx in frame_inds:
-            if not 0 <= frame_idx < self._cached_num_frames:
+            if frame_idx < 0 or (n_frames is not None and frame_idx >= n_frames):
                 raise IndexError(f"Frame index {frame_idx} out of range.")
+
+    def _exact_num_frames(self) -> int | None:
+        """Return the number of frames, or None if it can only be estimated."""
+        if self._cached_shape is not None:
+            return self._cached_shape[0]
+        return self.num_frames
 
     def read_batch(self, frame_inds) -> np.ndarray:
         """Read a batch of frames into a newly allocated `(N, H, W, C)` array.
@@ -1710,6 +1708,10 @@ class MediaVideo(VideoBackend):
     )
     _frame_ts_checked: bool = attrs.field(
         default=False, init=False, repr=False, eq=False
+    )
+    # The number of frames, or -1 if it can only be estimated (see `_exact_num_frames`).
+    _cached_num_frames: int | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
     )
     # Set when the times OpenCV reports turn out not to be those of the frames.
     _opencv_in_order: bool = attrs.field(
@@ -1873,6 +1875,31 @@ class MediaVideo(VideoBackend):
             # defer evaluation of this or give the user control over it.
             n_frames = legacy_reader.count_frames()
         return n_frames
+
+    def _exact_num_frames(self) -> int | None:
+        """Return the number of frames, or None if it can only be estimated.
+
+        The count is kept, since finding it can open the file again.
+        """
+        if self._cached_num_frames is None:
+            self._cached_num_frames = (
+                super(MediaVideo, self)._exact_num_frames()
+                if self._num_frames_is_exact()
+                else -1
+            )
+        return None if self._cached_num_frames < 0 else self._cached_num_frames
+
+    def _num_frames_is_exact(self) -> bool:
+        """Whether `num_frames` is a count, not an estimate from the duration."""
+        if self.plugin == "FFMPEG" or self._timestamps() is not None:
+            return True
+        if "av" in sys.modules:
+            try:
+                with av.open(self.filename) as container:
+                    return container.streams.video[0].frames > 0
+            except (av.FFmpegError, OSError, IndexError):
+                pass
+        return not _extension_token(self.filename).endswith("mkv")
 
     @property
     def fps(self) -> float | None:
@@ -2124,7 +2151,10 @@ class MediaVideo(VideoBackend):
         """
 
         def _read_from(reader) -> tuple[np.ndarray, np.ndarray]:
-            rgb = reader.read(index=frame_idx, **self._imageio_read_kwargs)
+            try:
+                rgb = reader.read(index=frame_idx, **self._imageio_read_kwargs)
+            except StopIteration as exc:
+                raise IndexError(f"Failed to read frame index {frame_idx}.") from exc
             gray = np.ascontiguousarray(reader.last_frame_gray()[..., None])
             return rgb, gray
 
@@ -2216,9 +2246,9 @@ class MediaVideo(VideoBackend):
         Raises:
             IndexError: If any index is negative or past the last frame, before
                 anything is written to ``out``. When the number of frames is only an
-                estimate (MKV without `frame_timestamps="scan"`), a frame that is
-                missing from the file is only found when it is read, after earlier
-                ones were written.
+                estimate (MKV without `frame_timestamps="scan"`), an index past the
+                end is only found when it is read, after earlier frames were
+                written, and OpenCV may return another frame for it.
         """
         inds = list(frame_inds)
         n = len(inds)
@@ -3615,6 +3645,9 @@ class TiffVideo(VideoBackend):
     EXTS = ("tif", "tiff")
     FORMATS = ("multi_page", "THW", "HWT", "THWC", "CHWT")
     format: str | None = None
+    _cached_num_frames: int | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
 
     @staticmethod
     def is_multipage(filename: str) -> bool:
@@ -3802,6 +3835,12 @@ class TiffVideo(VideoBackend):
                     f"TIFF of shape {shape} cannot be read with format {self.format}."
                 )
             return int(shape[self.format.index("T")])
+
+    def _exact_num_frames(self) -> int:
+        """Return the number of frames, kept since counting them reads the file."""
+        if self._cached_num_frames is None:
+            self._cached_num_frames = super(TiffVideo, self)._exact_num_frames()
+        return self._cached_num_frames
 
     def _read_frame(self, frame_idx: int) -> np.ndarray:
         """Read a single frame from the TIFF stack.
