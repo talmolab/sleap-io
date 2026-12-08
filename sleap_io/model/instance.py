@@ -125,12 +125,18 @@ class _PointRecord(np.record):
 
     def __getitem__(self, key):
         """Read a field, accepting `"complete"` as an alias of `"verified"`."""
+        # Fast path, as in `PointsArray.__getitem__`.
+        if not isinstance(key, (str, list)) or (type(key) is str and key != "complete"):
+            return super().__getitem__(key)
         if self.dtype.names and "complete" not in self.dtype.names:
             key = _renamed_field(key, stacklevel=3)
         return super().__getitem__(key)
 
     def __setitem__(self, key, value):
         """Set a field, accepting `"complete"` as an alias of `"verified"`."""
+        if not isinstance(key, (str, list)) or (type(key) is str and key != "complete"):
+            super().__setitem__(key, value)
+            return
         if self.dtype.names and "complete" not in self.dtype.names:
             key = _renamed_field(key, stacklevel=3)
         super().__setitem__(key, value)
@@ -168,10 +174,17 @@ class PointsArray(np.ndarray):
 
     def __getitem__(self, key):
         """Index the array, accepting `"complete"` as an alias of `"verified"`."""
+        # Fast path: only a `str` (or subclass) equal to "complete", or a list, can
+        # be renamed. Testing the type first never compares an array key with `!=`.
+        if not isinstance(key, (str, list)) or (type(key) is str and key != "complete"):
+            return super().__getitem__(key)
         return super().__getitem__(self._field_key(key))
 
     def __setitem__(self, key, value):
         """Set values, accepting `"complete"` as an alias of `"verified"`."""
+        if not isinstance(key, (str, list)) or (type(key) is str and key != "complete"):
+            super().__setitem__(key, value)
+            return
         super().__setitem__(self._field_key(key), value)
 
     def _field_key(self, key):
