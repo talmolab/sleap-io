@@ -4451,6 +4451,19 @@ def test_tiff_layout_without_metadata(tmp_path):
     np.testing.assert_array_equal(backend.get_frames(range(6))[..., 0], stack)
 
 
+def test_tiff_image_and_thumbnail(tmp_path):
+    """An image and a smaller one are one frame."""
+    image = np.arange(32 * 48, dtype=np.uint16).reshape(32, 48)
+    path = (tmp_path / "image.tif").as_posix()
+    with tifffile.TiffWriter(path) as tif:
+        tif.write(image)
+        tif.write(image[::4, ::4])
+    backend = VideoBackend.from_filename(path)
+    assert backend.format == "multi_page"
+    assert backend.shape == (1, 32, 48, 1)
+    np.testing.assert_array_equal(backend.get_frame(0)[..., 0], image)
+
+
 def test_tiff_multi_page_of_one_array(tmp_path):
     """`multi_page` reads the pages of an array, also of one with color planes."""
     stack = np.random.default_rng(0).integers(0, 255, (3, 6, 8), dtype=np.uint8)
@@ -4522,6 +4535,7 @@ def test_tiff_color_image(tmp_path, shape, options):
         ((6, 8, 5), {"planarconfig": "contig", "metadata": {"axes": "YXS"}}, "HWT"),
         ((6, 8, 4), {"planarconfig": "contig", "metadata": {"axes": "YXS"}}, "HWT"),
         ((4, 6, 8), {"planarconfig": "separate", "metadata": None}, "THW"),
+        ((2, 6, 8), {"planarconfig": "separate", "metadata": {"axes": "SYX"}}, "THW"),
         ((5, 6, 8), {"planarconfig": "separate", "metadata": {"axes": "SYX"}}, "THW"),
         ((3, 6, 8), {"planarconfig": "separate", "metadata": {"axes": "CYX"}}, "THW"),
     ],
@@ -4536,23 +4550,30 @@ def test_tiff_samples_that_are_not_colors(tmp_path, shape, options, expected_for
     if expected_format == "HWT":
         stack = np.moveaxis(stack, -1, 0)
     assert backend.shape == (*stack.shape, 1)
-    np.testing.assert_array_equal(backend.get_frame(2)[..., 0], stack[2])
+    np.testing.assert_array_equal(backend.get_frame(1)[..., 0], stack[1])
 
 
-@pytest.mark.parametrize("has_description", [True, False])
-def test_tiff_pages_of_other_sizes(tmp_path, has_description):
+@pytest.mark.parametrize(
+    "options, expected_format",
+    [
+        # An array of 3 pages, and of one page of 3 planes.
+        ({"photometric": "minisblack"}, "THW"),
+        ({"photometric": "minisblack", "planarconfig": "separate"}, "THW"),
+        ({"photometric": "rgb", "planarconfig": "separate"}, "THW"),
+        # Separate pages.
+        ({"metadata": None}, "multi_page"),
+    ],
+)
+def test_tiff_pages_of_other_sizes(tmp_path, options, expected_format):
     """Pages after the first that is shaped differently are not frames."""
     stack = np.random.default_rng(0).integers(0, 255, (3, 32, 48), dtype=np.uint8)
     path = (tmp_path / "stack.tif").as_posix()
     with tifffile.TiffWriter(path) as tif:
-        if has_description:
-            tif.write(stack, photometric="minisblack")
-        else:
-            for frame in stack:
-                tif.write(frame, metadata=None)
-        tif.write(np.zeros((16, 16), dtype=np.uint8), metadata=None)
+        for array in [stack] if expected_format == "THW" else stack:
+            tif.write(array, **options)
+        tif.write(np.zeros((16, 16), dtype=np.uint8))
     backend = VideoBackend.from_filename(path, grayscale=True)
-    assert backend.format == "multi_page"
+    assert backend.format == expected_format
     assert backend.shape == (3, 32, 48, 1)
     np.testing.assert_array_equal(backend.get_frames(range(3))[..., 0], stack)
     np.testing.assert_array_equal(backend.get_frame(2)[..., 0], stack[2])

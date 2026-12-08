@@ -3727,33 +3727,69 @@ class TiffVideo(VideoBackend):
             # Check if multi-page first
             is_multi = TiffVideo.is_multipage(filename)
 
-            if is_multi:
+            if is_multi and not TiffVideo._is_array_and_extras(filename):
                 return "multi_page", {"shape": shape}
 
-            # What the file says comes before what its shape suggests
-            layout = TiffVideo._detect_from_axes(filename) if img.ndim > 2 else None
-            if layout in ("single_frame", "multi_page"):
-                return layout, {"shape": shape}
-            elif layout is not None and len(layout) == img.ndim:
-                return f"rank{img.ndim}_video", {"shape": shape, "format": layout}
-
-            # Single page cases
-            if img.ndim == 2:
-                # Rank-2: single channel image
-                return "single_frame", {"shape": shape}
-            elif img.ndim == 3:
-                # Rank-3: could be HWC (single frame) or THW/HWT (video)
-                page = TiffVideo._first_page_shape(filename)
-                return TiffVideo._detect_rank3_format(shape, page)
-            elif img.ndim == 4:
-                # Rank-4: video with channels
-                page = TiffVideo._first_page_shape(filename)
-                return TiffVideo._detect_rank4_format(shape, page)
-            else:
-                return "single_frame", {"shape": shape}
+            format_type, metadata = TiffVideo._detect_array_format(filename, shape)
+            if is_multi and format_type == "single_frame":
+                return "multi_page", {"shape": shape}
+            return format_type, metadata
 
         except Exception:
             return "single_frame", {"shape": None}
+
+    @staticmethod
+    def _is_array_and_extras(filename: str) -> bool:
+        """Check if a TIFF file is an array that tifffile saved, then unlike pages.
+
+        Args:
+            filename: Path to a TIFF file that holds several arrays or images.
+
+        Returns:
+            True if the page after the first array is not shaped like its pages (it may
+            be a thumbnail), so that it can't be another frame.
+        """
+        try:
+            with tifffile.TiffFile(filename) as tif:
+                first, series = tif.pages[0], tif.series[0]
+                if series.kind != "shaped":
+                    return False
+                after = tif.pages[series.size // first.size]
+                return (after.shape, after.dtype) != (first.shape, first.dtype)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _detect_array_format(filename: str, shape: tuple) -> tuple[str, dict]:
+        """Detect the format of the first array of a TIFF file.
+
+        Args:
+            filename: Path to the TIFF file.
+            shape: Shape of the array.
+
+        Returns:
+            Tuple of (format_type, metadata), as for `detect_format`.
+        """
+        ndim = len(shape)
+
+        # What the file says comes before what its shape suggests
+        layout = TiffVideo._detect_from_axes(filename) if ndim > 2 else None
+        if layout in ("single_frame", "multi_page"):
+            return layout, {"shape": shape}
+        elif layout is not None and len(layout) == ndim:
+            return f"rank{ndim}_video", {"shape": shape, "format": layout}
+
+        if ndim == 3:
+            # Rank-3: could be HWC (single frame) or THW/HWT (video)
+            page = TiffVideo._first_page_shape(filename)
+            return TiffVideo._detect_rank3_format(shape, page)
+        elif ndim == 4:
+            # Rank-4: video with channels
+            page = TiffVideo._first_page_shape(filename)
+            return TiffVideo._detect_rank4_format(shape, page)
+        else:
+            # Rank-2 is a single channel image
+            return "single_frame", {"shape": shape}
 
     @staticmethod
     def _detect_from_axes(filename: str) -> str | None:
