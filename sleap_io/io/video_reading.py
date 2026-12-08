@@ -1708,6 +1708,10 @@ class MediaVideo(VideoBackend):
     _frame_ts_checked: bool = attrs.field(
         default=False, init=False, repr=False, eq=False
     )
+    # Set when the times OpenCV reports turn out not to be those of the frames.
+    _opencv_in_order: bool = attrs.field(
+        default=False, init=False, repr=False, eq=False
+    )
 
     @plugin.validator
     def _validate_plugin(self, attribute, value):
@@ -1997,6 +2001,8 @@ class MediaVideo(VideoBackend):
         """
         if not 0 <= frame_idx < len(timestamps):
             return reader, None
+        if self._opencv_in_order:
+            return self._opencv_read_in_order(reader, frame_idx)
 
         def _position_after_read() -> int | None:
             return timestamps.index_of_msec(reader.get(cv2.CAP_PROP_POS_MSEC))
@@ -2047,12 +2053,42 @@ class MediaVideo(VideoBackend):
                 break
             margin_ms = margin_ms * 2 + 1000.0
 
-        # Last resort: read every frame from the start.
+        # Last resort: read every frame from the start, which needs no times. If they
+        # are not the times OpenCV reports, read like this from now on.
         reader.release()
         reader = cv2.VideoCapture(self.filename)
         if self.keep_open:
             self._open_reader = reader
-        return reader, _read_forward(0)
+        reader, img = self._opencv_read_in_order(reader, frame_idx)
+        if img is not None and _position_after_read() != frame_idx:
+            self._opencv_in_order = True
+        return reader, img
+
+    def _opencv_read_in_order(
+        self, reader: cv2.VideoCapture, frame_idx: int
+    ) -> tuple[cv2.VideoCapture, np.ndarray | None]:
+        """Read one frame with an OpenCV capture that never seeks.
+
+        Frames are counted as they are read, starting over for an earlier frame.
+
+        Args:
+            reader: The OpenCV capture to read with, which has not been sought.
+            frame_idx: Index of frame to read.
+
+        Returns:
+            A tuple of `(reader, img)`, as `_opencv_read` returns.
+        """
+        position = int(reader.get(cv2.CAP_PROP_POS_FRAMES))
+        if position > frame_idx:
+            reader.release()
+            reader = cv2.VideoCapture(self.filename)
+            if self.keep_open:
+                self._open_reader = reader
+            position = 0
+        for _ in range(frame_idx - position):
+            reader.grab()
+        success, img = reader.read()
+        return reader, (img if success else None)
 
     def _opencv_get_reader(self) -> tuple[cv2.VideoCapture, bool]:
         """Return `(reader, should_release)` for an OpenCV read."""

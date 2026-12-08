@@ -869,3 +869,17 @@ def test_nvdec_reader_out_of_range(tmp_path, use_nvdec):
             with pytest.raises(IndexError, match=f"^Frame index {bad} out of range"):
                 reader.read_batch_into([0, 1, bad], out)
             assert (out == 7).all()
+
+
+def test_nvdec_reader_cpu_fallback_position(tmp_path):
+    """On the CPU fallback, sequential reads go on after the last batch read."""
+    clip = _make_synthetic_mp4(tmp_path / "clip.mp4", n_frames=10)
+    with NVDECVideoReader(clip, use_nvdec=False) as reader:
+        reader.read_batch([4, 2, 5, 3])
+        assert reader._fallback_next_idx == 6
+        # A read that fails leaves the position where it was.
+        with pytest.raises(IndexError):
+            reader.read_batch([0, 10])
+        assert reader._fallback_next_idx == 6
+        reader.reset()
+        assert reader._fallback_next_idx == 0

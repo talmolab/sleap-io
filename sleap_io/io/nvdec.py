@@ -341,7 +341,8 @@ class NVDECVideoReader:
     the Y plane with an exact 13-bit FFmpeg MPEG-to-full GPU LUT. Color reads
     convert NV12 to RGB on the GPU with the same BT.601 integer arithmetic as
     the PyAV backend (FFmpeg swscale on x86). Both are bit-identical to CPU PyAV
-    for codecs with bit-exact decoding such as H.264, HEVC and VP9.
+    for codecs with bit-exact decoding such as H.264, HEVC and VP9, except color
+    on other CPUs (aarch64), where swscale's conversion can differ slightly.
 
     Only 8-bit streams are decoded with NVDEC, and color only for 4:2:0 video
     with even frame dimensions; other streams fall back to PyAV.
@@ -904,7 +905,6 @@ class NVDECVideoReader:
         stop = min(total, start + batch_size)
         inds = list(range(start, stop))
         n = len(inds)
-        self._fallback_next_idx = stop
 
         use_pin = device.type == "cuda"
         if (
@@ -919,6 +919,7 @@ class NVDECVideoReader:
             )
         host_np = self._pinned_stage.numpy()
         self._fallback_backend.read_batch_into(inds, host_np[:n])
+        self._fallback_next_idx = stop
         # Blocking host-to-device copies: the pinned buffer is reused by the next
         # call, so an asynchronous copy still queued behind other GPU work would
         # read frames of the next batch.
@@ -992,7 +993,10 @@ class NVDECVideoReader:
                 raise IndexError(f"Frame index {frame_idx} out of range.")
 
         if not self.using_nvdec:
-            return self._fallback_backend.read_batch_into(inds, out)
+            frames = self._fallback_backend.read_batch_into(inds, out)
+            # Sequential reads go on after these frames, as with NVDEC.
+            self._fallback_next_idx = max(inds) + 1
+            return frames
         return self._read_batch_into_nvdec(inds, out)  # pragma: no cover - needs GPU
 
     def _read_batch_into_nvdec(  # pragma: no cover - needs GPU

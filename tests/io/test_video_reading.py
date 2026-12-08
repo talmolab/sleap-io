@@ -31,6 +31,7 @@ from sleap_io.io.video_reading import (
     TiffVideo,
     VideoBackend,
     _frame_timestamps,
+    _FrameTimestamps,
     _has_tiff_orientation,
     _probe_video_codec,
     get_default_frame_timestamps,
@@ -4230,6 +4231,29 @@ def test_default_frame_timestamps(tmp_path, plugin, reset_default_frame_timestam
     assert MediaVideo(path, plugin=plugin).frame_timestamps == "auto"
     with pytest.raises(ValueError, match="frame_timestamps"):
         set_default_frame_timestamps("always")
+
+
+@pytest.mark.parametrize("keep_open", [True, False])
+def test_opencv_timestamps_do_not_match(tmp_path, keep_open):
+    """OpenCV reports other times than the timestamps: frames are read in order."""
+    pytest.importorskip("cv2")
+    path = write_marker_video(tmp_path / "vfr.mp4", vfr_pts_ms())
+    timestamps = _frame_timestamps(path, "scan")
+    backend = MediaVideo(path, plugin="opencv", grayscale=True, keep_open=keep_open)
+    # As if OpenCV measured times from 10 s before the stream starts.
+    backend._frame_ts = _FrameTimestamps(
+        timestamps.pts,
+        timestamps.keyframe_pts,
+        timestamps.time_base,
+        timestamps.start_time - int(10 / timestamps.time_base),
+    )
+    backend._frame_ts_checked = True
+    try:
+        for frame_idx in [30, 31, 5, 60, 0]:
+            assert vfr_marker(backend.get_frame(frame_idx)) == frame_idx
+        assert backend._opencv_in_order
+    finally:
+        backend.close()
 
 
 @pytest.mark.parametrize("bad", [[0, 2, -1], [0, 2, 100_000]])
