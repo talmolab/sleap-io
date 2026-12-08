@@ -830,6 +830,9 @@ class Video:
         Raises:
             IndexError: If any index is negative or not a frame of the video, before
                 anything is written to `out`.
+            TypeError: If the dtype of `out` cannot hold every value of the frames'
+                dtype (such as 16-bit frames and a `uint8` array), before anything is
+                written to `out`.
         """
         self._ensure_open()
         return self.backend.read_batch_into(frame_inds, out)
