@@ -4364,6 +4364,42 @@ def test_tiff_detected_layout(
     np.testing.assert_array_equal(backend.get_frame(last), expected)
 
 
+@pytest.mark.parametrize(
+    "shape, options, expected_format",
+    [
+        ((3, 6, 8, 3), {"photometric": "rgb"}, "THWC"),
+        ((1, 6, 8, 3), {"photometric": "rgb"}, "THWC"),
+        ((3, 6, 8, 4), {"photometric": "rgb"}, "THWC"),
+        ((3, 6, 8, 1), {}, "THWC"),
+        ((3, 6, 8, 7), {}, "CHWT"),  # Pages of 8x7.
+        (
+            (3, 6, 8, 5),
+            {"photometric": "minisblack", "planarconfig": "contig"},
+            "CHWT",
+        ),
+    ],
+)
+def test_tiff_detected_layout_one_or_three_first(
+    tmp_path, shape, options, expected_format
+):
+    """One or three come first as frames only if each page is a whole frame.
+
+    sleap-io.js is tested with the same cases, so that both read the same frames.
+    """
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, np.zeros(shape, dtype=np.uint8), **options)
+    assert VideoBackend.from_filename(path).format == expected_format
+
+
+@pytest.mark.parametrize("options", [{}, {"metadata": {"axes": "TYX"}}])
+def test_tiff_detected_layout_as_many_frames_as_rows(tmp_path, options):
+    """A stack with as many frames as rows can't be told from one of square frames."""
+    path = (tmp_path / "stack.tif").as_posix()
+    tifffile.imwrite(path, np.zeros((6, 6, 8), dtype=np.uint8), **options)
+    assert VideoBackend.from_filename(path).shape == (8, 6, 6, 1)
+    assert VideoBackend.from_filename(path, format="THW").shape == (6, 6, 8, 1)
+
+
 def test_tiff_detected_layout_single_frame(tmp_path):
     """A single RGB page is an image, not a stack."""
     path = (tmp_path / "image.tif").as_posix()

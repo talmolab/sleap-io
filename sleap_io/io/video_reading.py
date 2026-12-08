@@ -3839,8 +3839,9 @@ class TiffVideo(VideoBackend):
         dim1, dim2, dim3, dim4 = shape
 
         # Check if first or last dimension is 1 or 3 (channels). A first dimension of 1
-        # or 3 counts frames instead if each page is a whole color frame.
-        if dim1 in (1, 3) and shape[1:] != page:
+        # or 3 counts frames instead if each page is a whole gray, RGB or RGBA frame.
+        page_is_frame = shape[1:] == page and dim4 in (1, 3, 4)
+        if dim1 in (1, 3) and not page_is_frame:
             # CHWT format
             return "rank4_video", {
                 "shape": shape,
