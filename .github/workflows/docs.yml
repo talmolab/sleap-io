@@ -73,7 +73,9 @@ jobs:
       - name: Build and deploy docs to sleap-io-docs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EAGER_IMPORT: "1"
+          EAGER_IMPORT: "1"  # Force eager imports for docs introspection
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           set -euo pipefail
 
@@ -83,14 +85,24 @@ jobs:
 
           # Build and commit docs onto local gh-pages branch
           if [ "${{ github.event_name }}" = "release" ] && [ "${{ github.event.action }}" = "published" ]; then
-            if [ "${{ github.event.release.prerelease }}" = "true" ]; then
+            # Pick the alias this release's docs get. A pre-release gets
+            # "prerelease", never "latest". A stable release gets "latest" only
+            # if no newer stable version is already published (so a patch
+            # release of an older line doesn't take over the docs).
+            if [ "$PRERELEASE" = "true" ]; then
               ALIAS="prerelease"
             else
-              ALIAS="latest"
+              git show gh-pages:versions.json > /tmp/versions.json 2>/dev/null || echo "[]" > /tmp/versions.json
+              ALIAS=$(uv run python scripts/docs_alias.py "$TAG" /tmp/versions.json)
             fi
-            TARGET_LABEL="${{ github.event.release.tag_name }} ($ALIAS)"
-            uv run mike deploy -r docs -b gh-pages --update-aliases --allow-empty \
-              "${{ github.event.release.tag_name }}" "$ALIAS"
+            echo "Docs for $TAG get the alias: ${ALIAS:-(none)}"
+            if [ -n "$ALIAS" ]; then
+              TARGET_LABEL="$TAG ($ALIAS)"
+              uv run mike deploy -r docs -b gh-pages --update-aliases --allow-empty "$TAG" "$ALIAS"
+            else
+              TARGET_LABEL="$TAG"
+              uv run mike deploy -r docs -b gh-pages --allow-empty "$TAG"
+            fi
           else
             TARGET_LABEL="dev"
             uv run mike deploy -r docs -b gh-pages --update-aliases --allow-empty dev
