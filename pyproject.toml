@@ -136,7 +136,7 @@ markers = [
 skip = '.git*,*.css'
 check-hidden = true
 # ignore-regex = ''
-ignore-words-list = 'THW,HWT,THWC,CHWT,reencode'
+ignore-words-list = 'THW,HWT,THWC,CHWT,reencode,trun,pres,ot,disjointness'
 
 [tool.coverage.run]
 branch = true
