@@ -7256,13 +7256,13 @@ def test_encode_metadata_attr_drops_multiple_keys():
 
 
 def test_encode_metadata_attr_protected_overflow_raises():
-    """Protected keys (skeletons/nodes) overflowing alone raises a clear error."""
+    """Protected keys (skeletons/nodes) overflowing alone says to save as 3.0."""
     md = {
         "version": "2.0.0",
         "skeletons": [{"big": "x" * (METADATA_ATTR_SIZE_LIMIT + 1000)}],
         "nodes": [],
     }
-    with pytest.raises(ValueError, match="skeletons/nodes metadata alone"):
+    with pytest.raises(ValueError, match="Save in SLP format 3.0 instead"):
         _encode_metadata_attr(md)
 
 
@@ -12671,7 +12671,8 @@ def test_points_written_as_columns(tmp_path):
 
     with h5py.File(path, "r") as f:
         assert f["metadata"].attrs["format_id"] == SLP_FORMAT_ID
-        assert "required_features" not in f["metadata"].attrs
+        # The only required feature is where the skeletons are stored.
+        assert f["metadata"].attrs["required_features"].tolist() == [b"skeletons_json"]
         for name, columns in (
             ("points", ["labeled", "verified", "visible", "x", "y"]),
             ("pred_points", ["labeled", "score", "verified", "visible", "x", "y"]),
