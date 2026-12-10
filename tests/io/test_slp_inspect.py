@@ -1068,3 +1068,16 @@ def test_inspect_analysis_h5_uint8_include_occluded(tmp_path):
     assert info.preset == "standard"
     assert info.include_occluded is True
     assert info.datasets["tracks"]["dims"] == ["frame", "track", "node", "xy"]
+
+
+def test_inspect_v3_skeletons_json(tmp_path):
+    """A 3.0 file's /skeletons_json is known and its required feature supported."""
+    p = tmp_path / "v3_skeletons.slp"
+    sio.save_slp(_make_sample_labels(), p, slp_version="v3")
+
+    info = inspect_slp_file(p)
+    assert info is not None
+    assert info.readable is True
+    assert info.required_features == ["skeletons_json"]
+    assert info.unsupported_features == []
+    assert info.unknown_toplevel == []

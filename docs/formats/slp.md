@@ -27,8 +27,8 @@ SLP files have the following hierarchical structure:
 file.slp
 ├── /metadata                    # Group: Format and skeleton metadata
 │   ├── @format_id               # Attribute: Format version (float, e.g., 3.0)
-│   ├── @required_features       # Attribute: Features a reader must understand (optional)
-│   └── @json                    # Attribute: JSON metadata string (skeletons, nodes; ≤64 KB)
+│   ├── @required_features       # Attribute: Features a reader must understand (3.0: skeletons_json)
+│   └── @json                    # Attribute: JSON metadata string (2.x: also skeletons, nodes; ≤64 KB)
 │
 ├── /videos_json                 # Dataset: Video metadata (variable-length bytes)
 ├── /tracks_json                 # Dataset: Track metadata (variable-length bytes)
@@ -44,6 +44,7 @@ file.slp
 │   ├── frame_group_meta         # Dataset: per-frame-group JSON metadata blobs (optional)
 │   └── instance_group_meta      # Dataset: per-instance-group JSON metadata blobs (optional)
 ├── /provenance_json             # Dataset: Provenance metadata (JSON bytes, optional)
+├── /skeletons_json              # Dataset: Skeletons (compact JSON bytes, 3.0)
 │
 ├── /frames/                     # Group: Labeled frames, one dataset per column (3.0+)
 │   ├── video                    # Dataset: int64 index into videos_json
@@ -239,6 +240,7 @@ indexes, the identity and category links and the session tables — is a group o
 | `event_types/` | group | Frame-spanning event catalog: `name` dataset + optional `description` + `meta_*` EAV metadata (Format 2.6+, optional) |
 | `events/` | group | Frame-spanning event annotations: columnar per-field datasets + ragged CSR `scores`/`score_offsets` framewise traces (Format 2.6+, optional) |
 | `provenance_json` | `bytes` | JSON object of provenance metadata (optional) |
+| `skeletons_json` | `bytes` | JSON array of skeletons (format 3.0 files; see [Skeletons](#skeletons)) |
 
 `videos_json`, `tracks_json`, `suggestions_json` and `sessions_json` hold one JSON
 document per row and are written as variable-length UTF-8 strings. Files written by older versions of sleap-io (and by
@@ -247,11 +249,12 @@ are read identically.
 
 ### Provenance storage and the 64 KB metadata limit
 
-The skeletons and nodes live in the `metadata/@json` HDF5 *attribute*. HDF5 caps
-any single attribute at 64 KB (65,536 bytes), so provenance — which can grow
-without bound (e.g. `merge_history` accrues a record on every
-[`Labels`][sleap_io.Labels] `merge()`) — is stored in its own
-`/provenance_json` *dataset*, which has no such limit.
+HDF5 caps any single attribute, such as `metadata/@json`, at 64 KB (65,536
+bytes). Data that can be large is therefore kept in *datasets*, which have no
+such limit: skeletons in `/skeletons_json` (format 3.0, see
+[Skeletons](#skeletons)) and provenance — which can grow without bound (e.g.
+`merge_history` accrues a record on every [`Labels`][sleap_io.Labels]
+`merge()`) — in `/provenance_json`.
 
 Reading is backward compatible: provenance is read from `/provenance_json` when
 present, otherwise from the `provenance` key inside the `metadata/@json`
@@ -263,8 +266,14 @@ As a final safeguard, if the `metadata/@json` blob would still exceed 64 KB
 after relocating provenance, its largest droppable top-level keys are removed
 (largest-first) until it fits and a `UserWarning` names the dropped keys. This is
 lossless — provenance is already in `/provenance_json` and the other droppable
-keys are empty placeholders whose data lives in their own datasets — so saving
-never fails on oversized metadata.
+keys are empty placeholders whose data lives in their own datasets.
+
+The one exception is the 2.x layout, which keeps the skeletons and nodes in the
+attribute. Skeletons whose legacy JSON exceeds the limit (a few hundred nodes
+with many edges and symmetries) can't be stored there: with the default
+`slp_version="auto"` the save writes format 3.0 instead and warns
+(`SlpLayoutWarning`), and with `slp_version="v2"` (or `legacy_format=True`) it
+raises a `ValueError` that says to save as format 3.0.
 
 ### Forward compatibility: preserving unknown datasets
 
@@ -484,9 +493,53 @@ version is always dropped.
 
 ## Skeletons
 
-[`Skeleton`][sleap_io.Skeleton] definitions are stored in the `/metadata` group's `json` attribute. The metadata JSON contains both a global node list and skeleton definitions that reference [`Node`][sleap_io.Node]s by index.
+[`Skeleton`][sleap_io.Skeleton] definitions are stored in one of two places:
 
-### JSON Format (SLP Files)
+- **Format 3.0**: the top-level `/skeletons_json` dataset, in the compact layout
+  below. The file lists `skeletons_json` in the `/metadata` `required_features`
+  attribute, and the `metadata/@json` attribute has no `skeletons` or `nodes`
+  keys.
+- **2.x layout**: the `/metadata` group's `json` attribute, in the legacy
+  networkx/jsonpickle layout ([below](#legacy-json-format-2x-slp-files)), which
+  holds a global node list and skeleton definitions that reference
+  [`Node`][sleap_io.Node]s by index.
+
+Readers use `/skeletons_json` when the file has it and the legacy keys
+otherwise.
+
+### `/skeletons_json` (format 3.0)
+
+A scalar fixed-length byte string dataset (`S<n>`) holding UTF-8 JSON: an array
+with one object per skeleton, in skeleton-index order (the index that
+`/instances/skeleton` refers to).
+
+```json
+[{"name":"fly","nodes":["head","thorax","wingL","wingR"],"edges":[[1,0],[1,2],[1,3]],"symmetries":[[2,3]]}]
+```
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `name` | `string` | Skeleton name. Omitted when the skeleton has no name; a missing key and `null` both mean no name |
+| `nodes` | `string[]` | Node names, in node order. Any string is a valid name |
+| `edges` | `[int, int][]` | `[source, destination]` indices into this skeleton's `nodes`, in edge order |
+| `symmetries` | `[int, int][]` | `[a, b]` indices into this skeleton's `nodes` with `a < b`, in symmetry order |
+
+`nodes`, `edges` and `symmetries` are always written (as empty arrays when
+empty). Two skeletons may share a name, a skeleton may have no nodes, and readers
+ignore keys they don't know. There is no global node list and no node weight.
+
+An in-place update (sleap-io.js, which can't delete a dataset) may overwrite the
+value with shorter JSON padded with trailing NUL bytes to the dataset's size, so
+readers strip trailing NULs before parsing. Fresh writes are not padded.
+
+Writers serialize canonically, so that sleap-io and sleap-io.js write the same
+bytes for the same skeletons: keys in the order above, no whitespace, non-ASCII
+characters unescaped (`json.dumps(..., separators=(",", ":"), ensure_ascii=False)`
+in Python, `JSON.stringify` in JavaScript). Readers don't depend on it. See
+[`encode_skeletons_json`][sleap_io.io.skeleton.encode_skeletons_json] and
+[`decode_skeletons_json`][sleap_io.io.skeleton.decode_skeletons_json].
+
+### Legacy JSON Format (2.x SLP Files)
 
 ```json
 {
@@ -613,7 +666,7 @@ The `/metadata` group stores format information and serialized metadata about th
 | Attribute | Type | Description |
 |-----------|------|-------------|
 | `format_id` | `float` | Format version (e.g., `3.0`) |
-| `required_features` | `str[]` | Features a reader must support to read the file (optional; none are defined yet) |
+| `required_features` | `str[]` | Features a reader must support to read the file (optional). Format 3.0 files written by sleap-io list `skeletons_json` (skeletons in the `/skeletons_json` dataset) |
 | `json` | `bytes` | JSON-encoded metadata string |
 
 ### JSON Structure
@@ -639,8 +692,8 @@ The `json` attribute contains a JSON object with the following fields:
 | Field | Type | Description |
 |-------|------|-------------|
 | `version` | `string` | SLEAP software version |
-| `skeletons` | `array` | Skeleton graph definitions (see [Skeletons](#skeletons)) |
-| `nodes` | `array` | Node definitions with names and weights |
+| `skeletons` | `array` | Skeleton graph definitions (see [Skeletons](#skeletons)). 2.x layout only: format 3.0 files store skeletons in `/skeletons_json` |
+| `nodes` | `array` | Node definitions with names and weights. 2.x layout only |
 | `videos` | `array` | Empty (stored in `/videos_json` dataset) |
 | `tracks` | `array` | Empty (stored in `/tracks_json` dataset) |
 | `suggestions` | `array` | Empty (stored in `/suggestions_json` dataset) |
@@ -2199,6 +2252,7 @@ Minor handling improvements for tracking_score (no schema change from 1.2).
 - Every table is range-checked on read: strictly for 3.0 tables, with a warning for older ones
 - New per-point `labeled` column, so unlabeled points round-trip; `complete` is renamed `verified`
 - Unknown columns are carried through re-saves, and `/metadata` gains an optional `required_features` attribute
+- Skeletons are stored in the compact `/skeletons_json` dataset (listed in `required_features` as `skeletons_json`) instead of the `metadata/@json` attribute, so skeletons of any size can be saved (see [Skeletons](#skeletons))
 - Older files clean up their points by default (`clean_legacy_points=True`: hidden points lose stale coordinates and stay labeled as `PointState.ABSENT`, and visible points without coordinates become hidden); pass `clean_legacy_points=False` to preserve raw stored points verbatim or `legacy_hidden="unlabeled"` to upcast legacy hidden points to unlabeled
 - Pose and row columns are uncompressed by default; `compression="gzip"` or `"lzf"` compresses them
 - [`LabelImageWriter`][sleap_io.LabelImageWriter] and [`merge_label_images`][sleap_io.merge_label_images] write 3.0 when asked (or when a merged source is 3.0), and lazy saves write session tables loaded from older files in the layout being saved

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json as stdlib_json
 from typing import Any
 
 import simplejson as json
@@ -796,6 +797,118 @@ class SkeletonSLPEncoder:
             )
 
         return skeletons_dicts, nodes_dicts
+
+
+def encode_skeletons_json(skeletons: list[Skeleton]) -> str:
+    """Serialize skeletons to the compact JSON of the SLP `/skeletons_json` dataset.
+
+    The result is a JSON array with one object per skeleton, in the given order:
+    `{"name": ..., "nodes": [...], "edges": [[src, dst], ...], "symmetries":
+    [[a, b], ...]}`. Edges and symmetries are pairs of indices into the skeleton's
+    own `nodes`, each symmetry sorted so that `a < b`. `name` is omitted for a
+    skeleton without one; the other keys are always written.
+
+    The serialization is canonical (key order as above, no whitespace, non-ASCII
+    characters kept as they are) so that every writer produces the same bytes for
+    the same skeletons.
+
+    Args:
+        skeletons: The skeletons to serialize.
+
+    Returns:
+        The JSON text. Encode it as UTF-8 to store it.
+    """
+    entries = []
+    for skeleton in skeletons:
+        node_inds = {node: i for i, node in enumerate(skeleton.nodes)}
+        entry = {}
+        if skeleton.name is not None:
+            entry["name"] = skeleton.name
+        entry["nodes"] = [node.name for node in skeleton.nodes]
+        entry["edges"] = [
+            [node_inds[edge.source], node_inds[edge.destination]]
+            for edge in skeleton.edges
+        ]
+        entry["symmetries"] = [
+            sorted(node_inds[node] for node in symmetry.nodes)
+            for symmetry in skeleton.symmetries
+        ]
+        entries.append(entry)
+    return stdlib_json.dumps(entries, separators=(",", ":"), ensure_ascii=False)
+
+
+def _skeletons_json_pairs(entry: dict, key: str, n_nodes: int, ind: int) -> list:
+    """Return the index pairs under `key` of one `/skeletons_json` entry.
+
+    Raises:
+        ValueError: If the pairs aren't pairs of indices into the skeleton's nodes.
+    """
+    pairs = entry.get(key, [])
+    if not isinstance(pairs, list):
+        raise ValueError(f"Skeleton {ind} in /skeletons_json: {key} is not a list.")
+    for pair in pairs:
+        if not (
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(type(i) is int and 0 <= i < n_nodes for i in pair)
+        ):
+            raise ValueError(
+                f"Skeleton {ind} in /skeletons_json: {key} entry {pair!r} is not a "
+                f"pair of indices into its {n_nodes} nodes."
+            )
+    return pairs
+
+
+def decode_skeletons_json(data: str | bytes) -> list[Skeleton]:
+    """Decode skeletons from the JSON of the SLP `/skeletons_json` dataset.
+
+    This reads the layout written by `encode_skeletons_json`. A missing or `null`
+    `name` means the skeleton has no name, and keys this decoder doesn't know are
+    ignored. Trailing NUL bytes (left by an in-place overwrite with shorter JSON)
+    are stripped before parsing.
+
+    Args:
+        data: The JSON text, as a string or UTF-8 bytes, possibly NUL-padded.
+
+    Returns:
+        The skeletons, in the stored order.
+
+    Raises:
+        ValueError: If the JSON is not a list of skeleton objects with string node
+            names and index pairs into each skeleton's nodes.
+    """
+    # A value overwritten in place by a shorter one is padded with trailing NUL
+    # bytes. JSON text never holds a raw NUL (it is escaped), so this is lossless.
+    if isinstance(data, bytes):
+        data = data.rstrip(b"\x00")
+    else:
+        data = data.rstrip("\x00")
+    entries = stdlib_json.loads(data)
+    if not isinstance(entries, list):
+        raise ValueError("/skeletons_json must hold a JSON array of skeletons.")
+    skeletons = []
+    for ind, entry in enumerate(entries):
+        names = entry.get("nodes") if isinstance(entry, dict) else None
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise ValueError(
+                f"Skeleton {ind} in /skeletons_json has no list of node names."
+            )
+        name = entry.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"Skeleton {ind} in /skeletons_json: name is not text.")
+        nodes = [Node(name=n) for n in names]
+        edges = [
+            Edge(source=nodes[s], destination=nodes[d])
+            for s, d in _skeletons_json_pairs(entry, "edges", len(nodes), ind)
+        ]
+        symmetries = [
+            Symmetry([nodes[a], nodes[b]])
+            for a, b in _skeletons_json_pairs(entry, "symmetries", len(nodes), ind)
+        ]
+        skeletons.append(
+            Skeleton(nodes=nodes, edges=edges, symmetries=symmetries, name=name)
+        )
+    return skeletons
 
 
 class SkeletonYAMLDecoder:

@@ -58,6 +58,7 @@ from sleap_io.io.slp import (
     SLP_FORMAT_ID_LIMIT,
     ExportCancelled,
     LabelImageWriter,
+    SlpLayoutWarning,
     _check_format_id,
     _copy_video_group,
     _create_json_rows_dataset,
@@ -7256,13 +7257,13 @@ def test_encode_metadata_attr_drops_multiple_keys():
 
 
 def test_encode_metadata_attr_protected_overflow_raises():
-    """Protected keys (skeletons/nodes) overflowing alone raises a clear error."""
+    """Protected keys (skeletons/nodes) overflowing alone says to save as 3.0."""
     md = {
         "version": "2.0.0",
         "skeletons": [{"big": "x" * (METADATA_ATTR_SIZE_LIMIT + 1000)}],
         "nodes": [],
     }
-    with pytest.raises(ValueError, match="skeletons/nodes metadata alone"):
+    with pytest.raises(ValueError, match="Save in SLP format 3.0 instead"):
         _encode_metadata_attr(md)
 
 
@@ -7277,6 +7278,282 @@ def test_write_metadata_standalone_provenance_dataset(tmp_path):
         assert "provenance_json" in f
     md = read_metadata(path)
     assert read_provenance(path, md)["source"] == "x.slp"
+
+
+def _big_skeleton(n_nodes: int = 800, name: str | None = "big") -> Skeleton:
+    """A skeleton whose legacy JSON is over the 64 KB attribute limit."""
+    return Skeleton(
+        nodes=[f"node_{i}" for i in range(n_nodes)],
+        edges=[(i - 1, i) for i in range(1, n_nodes)],
+        symmetries=[(2 * i + 1, 2 * i) for i in range(n_nodes // 4)],
+        name=name,
+    )
+
+
+def _skeleton_summary(skeleton: Skeleton) -> tuple:
+    return (
+        skeleton.name,
+        skeleton.node_names,
+        skeleton.edge_inds,
+        skeleton.symmetry_inds,
+    )
+
+
+def _skeletons_json_layout(path) -> tuple:
+    """Return (dataset present, required_features, metadata/json keys) of a file."""
+    with h5py.File(path, "r") as f:
+        required = f["metadata"].attrs.get("required_features")
+        return (
+            "skeletons_json" in f,
+            None if required is None else required.tolist(),
+            sorted(json.loads(f["metadata"].attrs["json"])),
+        )
+
+
+def _labels_on_skeletons(skeletons: list[Skeleton]) -> Labels:
+    """Labels with one instance on each non-empty skeleton, in one frame."""
+    video = Video(filename="test.mp4")
+    instances = [
+        Instance.from_numpy(np.arange(2 * len(s.nodes)).reshape(-1, 2), skeleton=s)
+        for s in skeletons
+        if s.nodes
+    ]
+    return Labels(
+        labeled_frames=[LabeledFrame(video=video, frame_idx=0, instances=instances)],
+        videos=[video],
+        skeletons=skeletons,
+    )
+
+
+def test_skeletons_json_large_skeleton_v3_roundtrip(tmp_path):
+    """A skeleton over the attribute limit saves in 3.0 and reads back equal."""
+    skeleton = _big_skeleton()
+    path = tmp_path / "big.slp"
+    save_slp(_labels_on_skeletons([skeleton]), path, slp_version="v3")
+
+    with h5py.File(path, "r") as f:
+        ds = f["skeletons_json"]
+        assert ds.shape == ()
+        assert ds.dtype.kind == "S"
+    assert _skeletons_json_layout(path) == (
+        True,
+        [b"skeletons_json"],
+        [
+            "negative_anchors",
+            "provenance",
+            "suggestions",
+            "tracks",
+            "version",
+            "videos",
+        ],
+    )
+    loaded = load_slp(path)
+    assert [_skeleton_summary(s) for s in loaded.skeletons] == [
+        _skeleton_summary(skeleton)
+    ]
+    assert loaded[0].instances[0].skeleton is loaded.skeletons[0]
+
+
+def test_skeletons_json_awkward_and_duplicate_skeletons(tmp_path):
+    """Awkward names, duplicate names, unnamed and empty skeletons round-trip."""
+    skeletons = [
+        Skeleton(
+            nodes=["1e3", "no", "null", 'quo"te', "ünï", "日本"],
+            edges=[(0, 1), (2, 3), (5, 4)],
+            symmetries=[(4, 3)],
+            name="null",
+        ),
+        Skeleton(nodes=["a", "b"], edges=[(0, 1)], name="dup"),
+        Skeleton(nodes=["c"], name="dup"),
+        Skeleton(nodes=["x", "y"], symmetries=[(1, 0)]),
+        Skeleton(name="empty"),
+    ]
+    path = tmp_path / "awkward.slp"
+    save_slp(_labels_on_skeletons(skeletons), path, slp_version="v3")
+
+    loaded = load_slp(path)
+    assert [_skeleton_summary(s) for s in loaded.skeletons] == [
+        _skeleton_summary(s) for s in skeletons
+    ]
+    # Instances keep pointing at the right skeleton, also between duplicate names.
+    assert [inst.skeleton for inst in loaded[0].instances] == loaded.skeletons[:4]
+
+
+def test_skeletons_json_v2_save_uses_legacy_keys(tmp_path):
+    """A 2.x save keeps skeletons in metadata/json and reads back through it."""
+    skeleton = Skeleton(nodes=["a", "b", "c"], edges=[(0, 1)], symmetries=[(1, 2)])
+    path = tmp_path / "v2.slp"
+    save_slp(_labels_on_skeletons([skeleton]), path, slp_version="v2")
+
+    present, required, keys = _skeletons_json_layout(path)
+    assert not present
+    assert required is None
+    assert "skeletons" in keys and "nodes" in keys
+    assert [_skeleton_summary(s) for s in read_skeletons(str(path))] == [
+        _skeleton_summary(skeleton)
+    ]
+
+
+@pytest.mark.parametrize(
+    "options", [{"slp_version": "v2"}, {"legacy_format": True}], ids=["v2", "legacy"]
+)
+def test_skeletons_json_explicit_v2_oversized_raises(tmp_path, options):
+    """An explicit 2.x save of an oversized skeleton refuses, before writing."""
+    path = tmp_path / "big.slp"
+    with pytest.raises(ValueError, match=r"Save in SLP format 3\.0 instead"):
+        save_slp(_labels_on_skeletons([_big_skeleton()]), path, **options)
+    assert not path.exists()
+
+
+def test_skeletons_json_auto_oversized_writes_v3(tmp_path):
+    """`auto` writes an oversized skeleton in 3.0 and says why."""
+    path = tmp_path / "big.slp"
+    with pytest.warns(SlpLayoutWarning, match="skeletons of .* bytes"):
+        save_slp(_labels_on_skeletons([_big_skeleton()]), path)
+    with h5py.File(path, "r") as f:
+        assert f["metadata"].attrs["format_id"] == SLP_FORMAT_ID
+        assert "skeletons_json" in f
+
+
+def test_skeletons_json_auto_small_skeleton_stays_v2(tmp_path):
+    """`auto` doesn't pick 3.0 for a skeleton that fits the attribute."""
+    path = tmp_path / "small.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SlpLayoutWarning)
+        save_slp(_labels_on_skeletons([_big_skeleton(n_nodes=20)]), path)
+    assert not _skeletons_json_layout(path)[0]
+
+
+def test_skeletons_json_resave_v3_file_as_v2(tmp_path):
+    """Saving a 3.0 file as 2.x leaves no dataset or required feature."""
+    skeleton = _big_skeleton(n_nodes=10)
+    v3_path = tmp_path / "v3.slp"
+    save_slp(_labels_on_skeletons([skeleton]), v3_path, slp_version="v3")
+
+    v2_path = tmp_path / "v2.slp"
+    save_slp(load_slp(v3_path, open_videos=False), v2_path, slp_version="v2")
+    present, required, keys = _skeletons_json_layout(v2_path)
+    assert (present, required) == (False, None)
+    assert "skeletons" in keys
+    assert [_skeleton_summary(s) for s in read_skeletons(str(v2_path))] == [
+        _skeleton_summary(skeleton)
+    ]
+
+
+def test_write_metadata_rewrite_as_v2_clears_skeletons_json(tmp_path):
+    """Rewriting metadata in place as 2.x removes the dataset and the feature only."""
+    labels = _labels_on_skeletons([Skeleton(nodes=["a", "b"], edges=[(0, 1)])])
+    path = str(tmp_path / "meta.slp")
+    write_metadata(path, labels)
+    write_metadata(path, labels)  # Idempotent on the same file.
+    assert _skeletons_json_layout(path)[:2] == (True, [b"skeletons_json"])
+
+    with h5py.File(path, "a") as f:
+        f["metadata"].attrs["required_features"] = np.array(
+            [b"other", b"skeletons_json"], dtype="S"
+        )
+    write_metadata(path, labels, legacy_format=True)
+    assert _skeletons_json_layout(path)[:2] == (False, [b"other"])
+
+    with h5py.File(path, "a") as f:
+        f["metadata"].attrs["required_features"] = np.array([b"skeletons_json"], "S")
+    write_metadata(path, labels, legacy_format=True)
+    assert _skeletons_json_layout(path)[:2] == (False, None)
+
+
+def test_read_skeletons_prefers_dataset(tmp_path):
+    """When the dataset is present, the legacy keys are not read."""
+    labels = _labels_on_skeletons([Skeleton(nodes=["legacy"], name="old")])
+    path = str(tmp_path / "both.slp")
+    write_metadata(path, labels, legacy_format=True)
+    with h5py.File(path, "a") as f:
+        f.create_dataset(
+            "skeletons_json", data=np.bytes_(b'[{"name":"new","nodes":["n"]}]')
+        )
+    assert [_skeleton_summary(s) for s in read_skeletons(path)] == [
+        ("new", ["n"], [], [])
+    ]
+
+
+def test_read_skeletons_nul_padded_dataset(tmp_path):
+    """A dataset overwritten in place with shorter, NUL-padded JSON reads back."""
+    labels = _labels_on_skeletons([Skeleton(nodes=["a", "b"], name="long_name")])
+    path = str(tmp_path / "padded.slp")
+    write_metadata(path, labels)
+    text = b'[{"name":"s","nodes":["n"]}]'
+    with h5py.File(path, "a") as f:
+        size = f["skeletons_json"].dtype.itemsize
+        # Overwrite the existing value in place, as h5wasm does.
+        f["skeletons_json"][()] = np.bytes_(text.ljust(size, b"\x00"))
+        assert f["skeletons_json"].dtype.itemsize == size > len(text)
+    assert [_skeleton_summary(s) for s in read_skeletons(path)] == [
+        ("s", ["n"], [], [])
+    ]
+
+
+def test_skeletons_json_lazy_roundtrip(tmp_path):
+    """The lazy load and save path reads and writes the dataset."""
+    skeleton = _big_skeleton()
+    path = tmp_path / "big.slp"
+    save_slp(_labels_on_skeletons([skeleton]), path, slp_version="v3")
+
+    lazy = load_slp(path, lazy=True, open_videos=False)
+    assert [_skeleton_summary(s) for s in lazy.skeletons] == [
+        _skeleton_summary(skeleton)
+    ]
+    out = tmp_path / "lazy_out.slp"
+    save_slp(lazy, out)
+    assert _skeletons_json_layout(out)[:2] == (True, [b"skeletons_json"])
+    assert [_skeleton_summary(s) for s in load_slp(out).skeletons] == [
+        _skeleton_summary(skeleton)
+    ]
+
+
+def test_skeletons_json_lazy_save_as_v2(tmp_path):
+    """A lazy save of a 3.0 file as 2.x moves skeletons back to the attribute."""
+    skeleton = _big_skeleton(n_nodes=10)
+    path = tmp_path / "v3.slp"
+    save_slp(_labels_on_skeletons([skeleton]), path, slp_version="v3")
+
+    out = tmp_path / "v2.slp"
+    save_slp(load_slp(path, lazy=True, open_videos=False), out, slp_version="v2")
+    assert _skeletons_json_layout(out)[:2] == (False, None)
+    assert [_skeleton_summary(s) for s in read_skeletons(str(out))] == [
+        _skeleton_summary(skeleton)
+    ]
+
+
+def test_write_metadata_standalone_skeletons_json(tmp_path):
+    """The standalone writer follows the format: dataset in 3.0, attribute in 2.x."""
+    skeleton = _big_skeleton(n_nodes=6, name=None)
+    path = str(tmp_path / "standalone.slp")
+    with h5py.File(path, "w"):
+        pass
+    _write_metadata_standalone(path, skeletons=[skeleton])
+    present, required, keys = _skeletons_json_layout(path)
+    assert (present, required) == (True, [b"skeletons_json"])
+    assert "skeletons" not in keys and "nodes" not in keys
+    assert [_skeleton_summary(s) for s in read_skeletons(path)] == [
+        _skeleton_summary(skeleton)
+    ]
+
+    # Rewriting the same file in the 2.x layout leaves nothing stale behind.
+    _write_metadata_standalone(path, format_id=1.8, skeletons=[skeleton])
+    present, required, keys = _skeletons_json_layout(path)
+    assert (present, required) == (False, None)
+    assert "skeletons" in keys
+    assert [_skeleton_summary(s) for s in read_skeletons(path)] == [
+        _skeleton_summary(skeleton)
+    ]
+
+
+def test_write_metadata_standalone_v2_oversized_raises(tmp_path):
+    """The standalone 2.x writer refuses an oversized skeleton with the 3.0 hint."""
+    path = str(tmp_path / "standalone.slp")
+    with h5py.File(path, "w"):
+        pass
+    with pytest.raises(ValueError, match=r'slp_version="v3"'):
+        _write_metadata_standalone(path, format_id=1.8, skeletons=[_big_skeleton()])
 
 
 def test_source_video_json_small_uses_attr(tmp_path):
@@ -12671,7 +12948,8 @@ def test_points_written_as_columns(tmp_path):
 
     with h5py.File(path, "r") as f:
         assert f["metadata"].attrs["format_id"] == SLP_FORMAT_ID
-        assert "required_features" not in f["metadata"].attrs
+        # The only required feature is where the skeletons are stored.
+        assert f["metadata"].attrs["required_features"].tolist() == [b"skeletons_json"]
         for name, columns in (
             ("points", ["labeled", "verified", "visible", "x", "y"]),
             ("pred_points", ["labeled", "score", "verified", "visible", "x", "y"]),

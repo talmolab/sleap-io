@@ -128,7 +128,12 @@ from sleap_io.io._remote import (
     _redact_names,
     _redact_text,
 )
-from sleap_io.io.skeleton import SkeletonSLPDecoder, SkeletonSLPEncoder
+from sleap_io.io.skeleton import (
+    SkeletonSLPDecoder,
+    SkeletonSLPEncoder,
+    decode_skeletons_json,
+    encode_skeletons_json,
+)
 from sleap_io.io.utils import (
     _read_dataset_from_open_file,
     is_file_accessible,
@@ -208,7 +213,13 @@ SLP_FORMAT_ID = 3.0
 # Features listed in a file's `/metadata` `required_features` attribute that this
 # version of sleap-io understands. A file that requires anything else is refused,
 # since reading it without understanding the feature could silently misread it.
-SLP_SUPPORTED_FEATURES: frozenset[str] = frozenset()
+#
+# - `skeletons_json`: skeletons are stored in the top-level `/skeletons_json`
+#   dataset (see `encode_skeletons_json`) instead of the `skeletons` and `nodes`
+#   keys of the `metadata/json` attribute. Every format 3.0 file written by
+#   sleap-io lists it.
+SKELETONS_JSON_FEATURE = "skeletons_json"
+SLP_SUPPORTED_FEATURES: frozenset[str] = frozenset({SKELETONS_JSON_FEATURE})
 
 
 # Values of the `slp_version` save option: "auto" writes the 2.x layout unless the
@@ -411,10 +422,11 @@ def _count_occluded_points(labels: Labels) -> int:
 def _v3_content(labels: Labels) -> list[str]:
     """Return what in the labels only SLP format 3.0 can store.
 
-    Four things need format 3.0: points marked as not labeled, occluded estimates
+    Five things need format 3.0: points marked as not labeled, occluded estimates
     (hidden points with coordinates, see `_count_occluded_points`), metadata on
-    instances, frames or bounding boxes, and unknown table columns kept from a file
-    written by a newer sleap-io.
+    instances, frames or bounding boxes, unknown table columns kept from a file
+    written by a newer sleap-io, and skeletons too large for the 2.x
+    `metadata/json` attribute (see `_legacy_skeletons_size`).
 
     Args:
         labels: Eager or lazily loaded labels.
@@ -477,27 +489,39 @@ def _v3_content(labels: Labels) -> list[str]:
         reasons.append(
             "unknown columns kept from a newer file (" + ", ".join(unknown) + ")"
         )
+    skeletons_size = _legacy_skeletons_size(labels.skeletons)
+    if skeletons_size > METADATA_ATTR_SIZE_LIMIT:
+        reasons.append(
+            f"skeletons of {skeletons_size} bytes (over the "
+            f"{METADATA_ATTR_SIZE_LIMIT}-byte limit of the 2.x metadata attribute)"
+        )
     return reasons
 
 
 def check_v2_set(labels: Labels | Iterable[Labels], unlabeled_as: str = "error"):
     """Refuse, before anything is written, labels the strict 2.x layout can't take.
 
-    `slp_version="v2"` refuses points marked as not labeled unless
-    `unlabeled_as="absent"`. For files written together, checking them all first
-    keeps a refused set from leaving some of its files written.
+    `slp_version="v2"` refuses skeletons too large for the 2.x `metadata/json`
+    attribute, and points marked as not labeled unless `unlabeled_as="absent"`.
+    For files written together, checking them all first keeps a refused set from
+    leaving some of its files written.
 
     Args:
         labels: The labels of one file or of every file written together.
         unlabeled_as: `"error"` or `"absent"` (see `write_labels`).
 
     Raises:
-        ValueError: If `unlabeled_as` is `"error"` and some point is marked as not
-            labeled.
+        ValueError: If some file's skeletons don't fit the 2.x layout (see
+            `_legacy_skeletons_size`), or if `unlabeled_as` is `"error"` and some
+            point is marked as not labeled.
     """
+    labels_list = [labels] if isinstance(labels, Labels) else list(labels)
+    for lbls in labels_list:
+        skeletons_size = _legacy_skeletons_size(lbls.skeletons)
+        if skeletons_size > METADATA_ATTR_SIZE_LIMIT:
+            raise _legacy_skeletons_error(skeletons_size)
     if unlabeled_as != "error":
         return
-    labels_list = [labels] if isinstance(labels, Labels) else list(labels)
     n_unlabeled = 0
     for lbls in labels_list:
         if lbls.is_lazy:
@@ -530,9 +554,9 @@ def resolve_slp_version(
        points marked as not labeled, occluded estimates (hidden points with
        coordinates, except in labels loaded from a file older than 3.0 with
        `clean_legacy_points=False`, whose hidden coordinates are stale positions),
-       metadata on instances, frames or bounding boxes, or unknown table columns
-       kept from a newer file. This warns once (`SlpLayoutWarning`), naming the
-       content.
+       metadata on instances, frames or bounding boxes, unknown table columns
+       kept from a newer file, or skeletons too large for the 2.x `metadata/json`
+       attribute. This warns once (`SlpLayoutWarning`), naming the content.
     4. The 2.x layout otherwise, which sleap-io < 0.10 and SLEAP can open.
 
     Several files written together (for example the splits of a dataset) are
@@ -4495,6 +4519,10 @@ def read_skeletons(
 ) -> list[Skeleton]:
     """Read `Skeleton` dataset from a SLEAP labels file.
 
+    Skeletons are read from the `/skeletons_json` dataset when the file has one
+    (format 3.0 files written by sleap-io), and otherwise from the legacy
+    `skeletons` and `nodes` keys of the `metadata/json` attribute.
+
     Args:
         labels_path: A string that contains the path to the labels file.
         _hdf5_file: An already-open `h5py.File` handle to read from. If provided,
@@ -4505,6 +4533,19 @@ def read_skeletons(
     Returns:
         A list of `Skeleton` objects.
     """
+    try:
+        raw = read_hdf5_dataset(labels_path, "skeletons_json", _hdf5_file=_hdf5_file)
+    except KeyError:
+        pass
+    else:
+        # A scalar dataset reads back as np.bytes_ (or a length-1 array from some
+        # writers). The legacy keys of metadata/json are not consulted.
+        if isinstance(raw, np.ndarray):
+            raw = raw.item()
+        return decode_skeletons_json(raw)
+
+    # Files without the dataset store skeletons in the legacy networkx/jsonpickle
+    # JSON of the metadata/json attribute.
     metadata = read_metadata(labels_path, _hdf5_file=_hdf5_file)
 
     # Get node names. This is a superset of all nodes across all skeletons. Note that
@@ -4555,7 +4596,83 @@ METADATA_ATTR_SIZE_LIMIT = 64_000
 # attribute because the reader has no other source for them. (``provenance`` is
 # stored in the ``provenance_json`` dataset, and the remaining keys are empty
 # placeholders whose real data lives in their own datasets, so all are droppable.)
+# ``skeletons`` and ``nodes`` are only in the attribute of 2.x layout files: format
+# 3.0 files store skeletons in the ``skeletons_json`` dataset instead.
 _METADATA_PROTECTED_KEYS = ("version", "skeletons", "nodes")
+
+
+def _legacy_skeletons_size(skeletons: list[Skeleton]) -> int:
+    """Return the size of the skeletons in the 2.x ``metadata/json`` attribute.
+
+    This is the size of the smallest attribute a 2.x layout save can write (the
+    protected keys alone, see `_encode_metadata_attr`). Above
+    `METADATA_ATTR_SIZE_LIMIT` the skeletons can only be saved in format 3.0.
+
+    Args:
+        skeletons: The skeletons to measure.
+
+    Returns:
+        The size in bytes.
+    """
+    skeletons_dicts, nodes_dicts = serialize_skeletons(skeletons)
+    md = {"version": "2.0.0", "skeletons": skeletons_dicts, "nodes": nodes_dicts}
+    return len(json.dumps(md, separators=(",", ":")).encode())
+
+
+def _legacy_skeletons_error(size: int) -> ValueError:
+    """Return the error for skeletons too large for the 2.x layout.
+
+    Args:
+        size: The size of the skeletons in the 2.x attribute (see
+            `_legacy_skeletons_size`).
+    """
+    return ValueError(
+        f"The skeletons take {size} bytes in the SLP 2.x metadata attribute, over "
+        f"HDF5's {METADATA_ATTR_SIZE_LIMIT}-byte attribute limit, so they can't be "
+        'saved in the 2.x layout (slp_version="v2" or legacy_format=True). Save in '
+        'SLP format 3.0 instead (slp_version="v3", or the default "auto"; '
+        "--slp-version v3 on the command line), which stores skeletons in the "
+        "/skeletons_json dataset."
+    )
+
+
+def _write_skeletons_dataset(
+    f: h5py.File, skeletons: list[Skeleton], *, legacy_format: bool
+) -> None:
+    """Write or clear the ``skeletons_json`` dataset and its required feature.
+
+    Format 3.0 files store skeletons in the top-level ``skeletons_json`` dataset
+    (see `encode_skeletons_json`) and list ``skeletons_json`` in the
+    ``required_features`` attribute of ``/metadata``. 2.x layout files store them in
+    the ``metadata/json`` attribute, so any dataset and feature left in the file by
+    an earlier write are removed. Repeated writes to the same open file stay
+    idempotent.
+
+    Args:
+        f: An open ``h5py.File`` handle (opened in a writable mode).
+        skeletons: The skeletons to store.
+        legacy_format: If `True`, the file is in the 2.x layout.
+    """
+    if "skeletons_json" in f:
+        del f["skeletons_json"]
+    grp = f.require_group("metadata")
+    required = [
+        r.decode() if isinstance(r, bytes) else str(r)
+        for r in np.atleast_1d(grp.attrs.get("required_features", []))
+    ]
+    required = [r for r in required if r != SKELETONS_JSON_FEATURE]
+    if not legacy_format:
+        f.create_dataset(
+            "skeletons_json",
+            data=np.bytes_(encode_skeletons_json(skeletons).encode("utf-8")),
+        )
+        required.append(SKELETONS_JSON_FEATURE)
+    if required:
+        grp.attrs["required_features"] = np.array(
+            [r.encode() for r in required], dtype="S"
+        )
+    elif "required_features" in grp.attrs:
+        del grp.attrs["required_features"]
 
 
 def _encode_metadata_attr(md: dict) -> np.bytes_:
@@ -4582,8 +4699,10 @@ def _encode_metadata_attr(md: dict) -> np.bytes_:
         attribute.
 
     Raises:
-        ValueError: If the protected keys (``skeletons``/``nodes``) alone exceed
-            the limit and so cannot be made to fit by dropping other keys.
+        ValueError: If the protected keys (``skeletons``/``nodes``, which only 2.x
+            layout files keep in the attribute) alone exceed the limit and so
+            cannot be made to fit by dropping other keys. The error tells the user
+            to save in format 3.0.
     """
 
     def _blob(d: dict) -> bytes:
@@ -4608,12 +4727,7 @@ def _encode_metadata_attr(md: dict) -> np.bytes_:
             break
 
     if len(blob) > METADATA_ATTR_SIZE_LIMIT:
-        raise ValueError(
-            "Unable to fit Labels metadata within HDF5's "
-            f"{METADATA_ATTR_SIZE_LIMIT}-byte attribute limit: the required "
-            f"skeletons/nodes metadata alone serializes to {len(blob)} bytes. "
-            "Reduce the number or size of the skeletons/nodes."
-        )
+        raise _legacy_skeletons_error(len(blob))
 
     warnings.warn(
         f"Labels metadata JSON ({original_size} bytes) exceeded the "
@@ -4650,10 +4764,46 @@ def _write_provenance_dataset(f: h5py.File, provenance: dict) -> None:
     )
 
 
+def _metadata_dict(
+    skeletons: list[Skeleton], provenance: dict, *, legacy_format: bool
+) -> dict:
+    """Build the dict stored in the ``metadata/json`` attribute.
+
+    Args:
+        skeletons: The skeletons of the file.
+        provenance: The JSON-safe provenance dict.
+        legacy_format: If `True`, the file is in the 2.x layout, which keeps the
+            skeletons in the attribute (keys ``skeletons`` and ``nodes``). Format
+            3.0 files store them in the ``skeletons_json`` dataset instead (see
+            `_write_skeletons_dataset`), so the keys are left out.
+
+    Returns:
+        The metadata dict.
+    """
+    md = {"version": "2.0.0"}
+    if legacy_format:
+        md["skeletons"], md["nodes"] = serialize_skeletons(skeletons)
+    md.update(
+        {
+            "videos": [],
+            "tracks": [],
+            "suggestions": [],  # TODO: Handle suggestions metadata.
+            "negative_anchors": {},
+            "provenance": provenance,
+        }
+    )
+    return md
+
+
 def write_metadata(labels_path: str, labels: Labels, *, legacy_format: bool = False):
     """Write metadata to a SLEAP labels file.
 
     This function will write the skeletons and provenance for the labels.
+
+    Format 3.0 files store the skeletons in the top-level ``skeletons_json``
+    dataset and list ``skeletons_json`` in the ``required_features`` attribute of
+    ``/metadata``; 2.x layout files keep them in the ``metadata/json`` attribute
+    (see `_write_skeletons_dataset`).
 
     Provenance is written to a dedicated top-level ``provenance_json`` dataset (not
     subject to HDF5's 64 KB attribute limit) and, when small enough, also mirrored
@@ -4669,8 +4819,6 @@ def write_metadata(labels_path: str, labels: Labels, *, legacy_format: bool = Fa
 
     See also: serialize_skeletons
     """
-    skeletons_dicts, nodes_dicts = serialize_skeletons(labels.skeletons)
-
     # Encode provenance into a JSON-safe dict (Path -> str). Build a copy so we
     # never mutate the caller's ``labels.provenance``. A reader records where the
     # labels came from here (``filename``, a merge's ``source_filename``), and a file's
@@ -4682,16 +4830,7 @@ def write_metadata(labels_path: str, labels: Labels, *, legacy_format: bool = Fa
         }
     )
 
-    md = {
-        "version": "2.0.0",
-        "skeletons": skeletons_dicts,
-        "nodes": nodes_dicts,
-        "videos": [],
-        "tracks": [],
-        "suggestions": [],  # TODO: Handle suggestions metadata.
-        "negative_anchors": {},
-        "provenance": provenance,
-    }
+    md = _metadata_dict(labels.skeletons, provenance, legacy_format=legacy_format)
 
     # Bump format_id based on features used
     has_instance_rois = any(
@@ -4858,6 +4997,7 @@ def write_metadata(labels_path: str, labels: Labels, *, legacy_format: bool = Fa
         # metadata/json attribute (when it fits) by `_encode_metadata_attr` for
         # older readers.
         _write_provenance_dataset(f, provenance)
+        _write_skeletons_dataset(f, labels.skeletons, legacy_format=legacy_format)
         grp.attrs["json"] = _encode_metadata_attr(md)
 
 
@@ -11033,18 +11173,9 @@ def _write_metadata_standalone(
             provenance[k] = provenance[k].as_posix()
     provenance = _mask_url_credentials_deep(provenance)
 
-    skeletons_dicts, nodes_dicts = serialize_skeletons(skeletons)
-
-    md = {
-        "version": "2.0.0",
-        "skeletons": skeletons_dicts,
-        "nodes": nodes_dicts,
-        "videos": [],
-        "tracks": [],
-        "suggestions": [],
-        "negative_anchors": {},
-        "provenance": provenance,
-    }
+    # The bumps below stay under 3.0, so the layout follows the given format.
+    legacy_format = format_id < SLP_FORMAT_ID
+    md = _metadata_dict(skeletons, provenance, legacy_format=legacy_format)
 
     if videos and any(v._crop_tuple() is not None for v in videos):
         format_id = max(format_id, 2.3)
@@ -11059,6 +11190,7 @@ def _write_metadata_standalone(
         # Mirror write_metadata: provenance goes to a dedicated dataset (no 64 KB
         # attribute limit), kept in the metadata/json attribute too when it fits.
         _write_provenance_dataset(f, provenance)
+        _write_skeletons_dataset(f, skeletons, legacy_format=legacy_format)
         grp.attrs["json"] = _encode_metadata_attr(md)
 
         # Write empty placeholder pose tables so read_labels can parse the file,
@@ -12291,6 +12423,8 @@ _KNOWN_TOPLEVEL_HDF5_NAMES = frozenset(
         "event_types",
         "events",
         "provenance_json",
+        # Skeletons of format 3.0 files (see `_write_skeletons_dataset`).
+        "skeletons_json",
         "frames",
         "instances",
         "points",

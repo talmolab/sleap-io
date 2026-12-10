@@ -12,7 +12,9 @@ from sleap_io.io.skeleton import (
     SkeletonYAMLDecoder,
     SkeletonYAMLEncoder,
     decode_skeleton,
+    decode_skeletons_json,
     encode_skeleton,
+    encode_skeletons_json,
 )
 
 
@@ -1724,3 +1726,103 @@ def test_slp_decoder_edge_type_pyid_resolution():
     assert len(skeleton.symmetries) == 1
     sym_nodes = {n.name for n in skeleton.symmetries[0].nodes}
     assert sym_nodes == {"left", "right"}
+
+
+# /skeletons_json codec (SLP format 3.0)
+def _skeleton_summary(skeleton: sio.Skeleton) -> tuple:
+    return (
+        skeleton.name,
+        skeleton.node_names,
+        skeleton.edge_inds,
+        skeleton.symmetry_inds,
+    )
+
+
+def test_encode_skeletons_json_canonical():
+    """The encoder writes the compact canonical JSON of the spec."""
+    skeleton = sio.Skeleton(
+        nodes=["head", "thorax", "wingL", "wingR"],
+        edges=[("thorax", "head"), ("thorax", "wingL"), ("thorax", "wingR")],
+        symmetries=[("wingR", "wingL")],
+        name="fly",
+    )
+    assert encode_skeletons_json([skeleton]) == (
+        '[{"name":"fly","nodes":["head","thorax","wingL","wingR"],'
+        '"edges":[[1,0],[1,2],[1,3]],"symmetries":[[2,3]]}]'
+    )
+
+
+def test_encode_skeletons_json_unnamed_and_empty():
+    """An unnamed skeleton has no name key; empty lists are always written."""
+    assert encode_skeletons_json([sio.Skeleton()]) == (
+        '[{"nodes":[],"edges":[],"symmetries":[]}]'
+    )
+    assert encode_skeletons_json([]) == "[]"
+
+
+def test_skeletons_json_roundtrip_awkward_names():
+    """Node and skeleton names of any text survive a round trip, unescaped."""
+    names = ["1e3", "no", "null", "true", 'quo"te', "back\\slash", "ünï", "日本", ""]
+    skeletons = [
+        sio.Skeleton(
+            nodes=names,
+            edges=[(i, i + 1) for i in range(len(names) - 1)],
+            symmetries=[(4, 3), (0, 8)],
+            name="null",
+        ),
+        sio.Skeleton(nodes=["a"], name="dup"),
+        sio.Skeleton(nodes=["b", "c"], edges=[(1, 0)], name="dup"),
+        sio.Skeleton(nodes=["x", "y"], symmetries=[(0, 1)]),
+        sio.Skeleton(name="empty"),
+    ]
+    text = encode_skeletons_json(skeletons)
+    assert "日本" in text and "ünï" in text
+    decoded = decode_skeletons_json(text.encode("utf-8"))
+    assert [_skeleton_summary(s) for s in decoded] == [
+        _skeleton_summary(s) for s in skeletons
+    ]
+    assert decoded[3].name is None
+
+
+def test_decode_skeletons_json_null_name_and_unknown_keys():
+    """A null name means no name; missing pair lists and unknown keys are fine."""
+    (skeleton,) = decode_skeletons_json(
+        '[{"name":null,"nodes":["a","b"],"edges":[[0,1]],"future":{"x":1}}]'
+    )
+    assert _skeleton_summary(skeleton) == (None, ["a", "b"], [(0, 1)], [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"nodes":[]}',
+        "[1]",
+        '[{"edges":[]}]',
+        '[{"nodes":["a",1]}]',
+        '[{"name":3,"nodes":[]}]',
+        '[{"nodes":["a"],"edges":{}}]',
+        '[{"nodes":["a","b"],"edges":[[0,2]]}]',
+        '[{"nodes":["a","b"],"edges":[[0,-1]]}]',
+        '[{"nodes":["a","b"],"edges":[[0]]}]',
+        '[{"nodes":["a","b"],"symmetries":[[true,false]]}]',
+        '[{"nodes":["a","b"],"symmetries":[[0,1.0]]}]',
+    ],
+)
+def test_decode_skeletons_json_rejects_malformed(text):
+    """Malformed skeleton JSON raises a ValueError instead of misreading."""
+    with pytest.raises(ValueError, match="skeletons_json"):
+        decode_skeletons_json(text)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'[{"name":"a","nodes":["x"]}]\x00\x00\x00',
+        '[{"name":"a","nodes":["x"]}]\x00',
+    ],
+    ids=["bytes", "str"],
+)
+def test_decode_skeletons_json_strips_trailing_nuls(data):
+    """A value NUL-padded by an in-place overwrite decodes as the JSON."""
+    (skeleton,) = decode_skeletons_json(data)
+    assert _skeleton_summary(skeleton) == ("a", ["x"], [], [])
