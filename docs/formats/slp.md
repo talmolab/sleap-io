@@ -250,8 +250,8 @@ are read identically.
 ### Provenance storage and the 64 KB metadata limit
 
 HDF5 caps any single attribute, such as `metadata/@json`, at 64 KB (65,536
-bytes). Data that can grow without bound is therefore kept in *datasets*, which
-have no such limit: skeletons in `/skeletons_json` (format 3.0, see
+bytes). Data that can be large is therefore kept in *datasets*, which have no
+such limit: skeletons in `/skeletons_json` (format 3.0, see
 [Skeletons](#skeletons)) and provenance — which can grow without bound (e.g.
 `merge_history` accrues a record on every [`Labels`][sleap_io.Labels]
 `merge()`) — in `/provenance_json`.
@@ -527,6 +527,10 @@ with one object per skeleton, in skeleton-index order (the index that
 `nodes`, `edges` and `symmetries` are always written (as empty arrays when
 empty). Two skeletons may share a name, a skeleton may have no nodes, and readers
 ignore keys they don't know. There is no global node list and no node weight.
+
+An in-place update (sleap-io.js, which can't delete a dataset) may overwrite the
+value with shorter JSON padded with trailing NUL bytes to the dataset's size, so
+readers strip trailing NULs before parsing. Fresh writes are not padded.
 
 Writers serialize canonically, so that sleap-io and sleap-io.js write the same
 bytes for the same skeletons: keys in the order above, no whitespace, non-ASCII

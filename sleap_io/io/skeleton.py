@@ -864,10 +864,11 @@ def decode_skeletons_json(data: str | bytes) -> list[Skeleton]:
 
     This reads the layout written by `encode_skeletons_json`. A missing or `null`
     `name` means the skeleton has no name, and keys this decoder doesn't know are
-    ignored.
+    ignored. Trailing NUL bytes (left by an in-place overwrite with shorter JSON)
+    are stripped before parsing.
 
     Args:
-        data: The JSON text, as a string or UTF-8 bytes.
+        data: The JSON text, as a string or UTF-8 bytes, possibly NUL-padded.
 
     Returns:
         The skeletons, in the stored order.
@@ -876,6 +877,12 @@ def decode_skeletons_json(data: str | bytes) -> list[Skeleton]:
         ValueError: If the JSON is not a list of skeleton objects with string node
             names and index pairs into each skeleton's nodes.
     """
+    # A value overwritten in place by a shorter one is padded with trailing NUL
+    # bytes. JSON text never holds a raw NUL (it is escaped), so this is lossless.
+    if isinstance(data, bytes):
+        data = data.rstrip(b"\x00")
+    else:
+        data = data.rstrip("\x00")
     entries = stdlib_json.loads(data)
     if not isinstance(entries, list):
         raise ValueError("/skeletons_json must hold a JSON array of skeletons.")
