@@ -8,7 +8,7 @@ This page lists what you can opt in to, the changes in behaviour that remain, th
 
 | What | Default (as in 0.9, except where noted) | Opt in with | What you get |
 | --- | --- | --- | --- |
-| The SLP layout a save writes | The 2.x layout, unless the labels were loaded from (or last saved as) format 3.0, or hold content only format 3.0 stores, such as occluded estimates (then format 3.0, with a warning; 0.9 always wrote 2.x) | `slp_version="v3"` (`--slp-version v3`) | Always format 3.0. `slp_version="v2"` always writes the 2.x layout. See [Which layout a save writes](formats/slp.md#which-layout-a-save-writes). |
+| The SLP layout a save writes | The 2.x layout, unless the labels were loaded from (or last saved as) format 3.0, or hold content only format 3.0 stores, such as occluded estimates or skeletons too large for the 2.x layout (then format 3.0, with a warning; 0.9 always wrote 2.x) | `slp_version="v3"` (`--slp-version v3`) | Always format 3.0. `slp_version="v2"` always writes the 2.x layout. See [Which layout a save writes](formats/slp.md#which-layout-a-save-writes). |
 | COCO and Ultralytics keypoint visibility | `v=0` hidden with no location, any other code visible, nothing marked verified | `visibility_encoding="ternary"` or `"auto"`, `v0_as` | With the ternary reading, `v=0` unlabeled, `v=1` occluded with its coordinates, labeled points verified. `"binary"` (which `"auto"` picks for files with `v=1` but no `v=2`) reads `v>0` as visible; `v0_as="absent"` keeps `v=0` hidden. See [Keypoint visibility](formats/coco.md#keypoint-visibility). |
 | COCO annotation fields | Not kept | `keep_metadata=True` | Ids, `iscrowd`, `area` and file names kept as record metadata, which `save_coco` reuses |
 | Nodes added by a skeleton change or a merge | Hidden with no location | `unmapped="unlabeled"` | Unlabeled, so training ignores them |
@@ -77,6 +77,14 @@ sio.set_default_frame_timestamps("off")
 It holds for the current process. Videos sent from it to worker processes (data loaders, `multiprocessing`) keep reading as they do here, but a worker that loads labels or videos itself needs the same line. For one video, pass `frame_timestamps="off"` to `sio.load_video`, or call `video.open(frame_timestamps="off")`; the choice is kept when that video is reopened, copied or pickled. It is not saved in labels files, so make it again after loading one.
 
 `"off"` does not undo fixes to the `pyav` plugin itself, which 0.10.0a2 also has: jumping to frames in open-GOP video (the x265 default) and in AVI files with B-frames now lands on the right ones, and the first frame of a video whose grayscale is detected can differ by a level or two.
+
+## Format 3.0 files written by 0.10.0a3
+
+From 0.10.0a3, a format 3.0 file stores its skeletons in a `/skeletons_json` dataset instead of the `metadata/json` attribute, which HDF5 limits to 64 KB. Files in the 2.x layout, which a save writes by default, are not affected.
+
+- **0.10.0a0 to 0.10.0a2 can't open these files.** They refuse them with `requires SLP features this version of sleap-io doesn't support (skeletons_json); upgrade sleap-io to read it`. 0.10.0a3 reads the format 3.0 files those pre-releases wrote.
+- **Skeletons too large for the 2.x layout can now be saved.** A skeleton of a few hundred nodes with many edges takes more than 64 KB in the 2.x layout, and saving it failed in every layout. A default save now writes such labels in format 3.0, with a `SlpLayoutWarning`. `slp_version="v2"` raises a `ValueError` that says to save as format 3.0.
+- **Code that reads skeletons with h5py** finds no `skeletons` or `nodes` keys in the `metadata/json` attribute of these files. Use `sio.load_slp`, or read the dataset (see [Skeletons](formats/slp.md#skeletons)).
 
 ## Python and PyAV
 
