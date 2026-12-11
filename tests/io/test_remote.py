@@ -12,7 +12,11 @@ live-internet test is marked ``@pytest.mark.live``.
 
 import asyncio
 import builtins
+import gc
+import json
 import os
+import signal
+import sys
 import threading
 import time
 import traceback
@@ -1738,6 +1742,114 @@ def test_build_fsspec_filesystem_cloud_scheme():
 
     fs = _build_fsspec_filesystem("s3")
     assert isinstance(fs, s3fs.S3FileSystem)
+
+
+@pytest.fixture
+def gcs_url(httpserver, monkeypatch):
+    """The `gs://` URL of an object that `httpserver` serves as Cloud Storage does.
+
+    gcsfs sends its requests to `STORAGE_EMULATOR_HOST` when that is set, and
+    `NO_GCE_CHECK` stops google-auth from looking for a metadata server, so a
+    test using this reaches nothing but the loopback server.
+    """
+    serve_body = _make_range_handler(_HDF5_BODY)
+    metadata = {
+        "kind": "storage#object",
+        "bucket": "bucket",
+        "name": "data.slp",
+        "size": str(len(_HDF5_BODY)),
+        "generation": "1",
+    }
+
+    def _serve(request):
+        if request.path.startswith("/download/"):
+            return serve_body(request)
+        if request.path.endswith("/data.slp"):
+            return Response(json.dumps(metadata), content_type="application/json")
+        # A listing of what is under the object's name, as if it were a folder.
+        listing = {"kind": "storage#objects"}
+        return Response(json.dumps(listing), content_type="application/json")
+
+    httpserver.expect_request(
+        "/storage/v1/b/bucket/o", method="GET"
+    ).respond_with_handler(_serve)
+    for prefix in ("/storage/v1", "/download/storage/v1"):
+        httpserver.expect_request(
+            f"{prefix}/b/bucket/o/data.slp", method="GET"
+        ).respond_with_handler(_serve)
+    monkeypatch.setenv("STORAGE_EMULATOR_HOST", httpserver.url_for("").rstrip("/"))
+    monkeypatch.setenv("NO_GCE_CHECK", "true")
+    return "gs://bucket/data.slp"
+
+
+@pytest.mark.parametrize("scheme", ["gs", "gcs"])
+def test_build_fsspec_filesystem_gcs_is_http_only(gcs_url, scheme):
+    """`gs`/`gcs` get gcsfs's HTTP-only filesystem, not its gRPC subclass.
+
+    Regression: the class fsspec's registry gives for `gs` opens a `grpc.aio`
+    channel on the first request to a bucket, and a child forked from a process
+    that holds one hangs when it frees or uses the filesystem.
+    """
+    import gcsfs.core
+
+    fs = _build_fsspec_filesystem(scheme)
+    assert type(fs) is gcsfs.core.GCSFileSystem
+    with fs.open(f"{scheme}://bucket/data.slp", mode="rb") as f:
+        assert f.read() == _HDF5_BODY
+
+
+@pytest.mark.parametrize("stream_mode", ["auto", "cache", "filecache", "download"])
+def test_open_url_gcs_builds_no_grpc_filesystem(gcs_url, tmp_path, stream_mode):
+    """No stream mode has fsspec's registry build the `gs` filesystem.
+
+    The `cache` and `filecache` modes open other schemes as a chained URL, which
+    would build the inner filesystem from the registry.
+    """
+    import gcsfs.core
+
+    registered = fsspec.get_filesystem_class("gs")
+    registered.clear_instance_cache()
+
+    file_like = open_url(gcs_url, stream_mode=stream_mode, cache_storage=tmp_path)
+    try:
+        assert file_like.read() == _HDF5_BODY
+    finally:
+        file_like.close()
+    # The registry's class is the HTTP-only one where gcsfs has no gRPC subclass.
+    built = {type(fs) for fs in registered._cache.values()}
+    assert built <= {gcsfs.core.GCSFileSystem}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork is only safe on Linux")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_open_url_gcs_in_forked_child(gcs_url):
+    """A child forked after a `gs://` read frees what it inherited and reads too."""
+    with open_url(gcs_url) as f:
+        assert f.read() == _HDF5_BODY
+
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - runs in the child
+        code = 1
+        try:
+            # fsspec dropped the parent's filesystems from its cache: free them.
+            gc.collect()
+            with open_url(gcs_url) as f:
+                if f.read() == _HDF5_BODY:
+                    code = 0
+        finally:
+            os._exit(code)
+
+    deadline = time.monotonic() + 30
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            pytest.fail("the forked child hung on a gs:// filesystem")
+        time.sleep(0.05)
+    assert os.waitstatus_to_exitcode(status) == 0
 
 
 def test_open_url_invalid_stream_mode_raises_value_error(httpserver):

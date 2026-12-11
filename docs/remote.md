@@ -146,6 +146,18 @@ labels = sio.load_slp("gs://my-bucket/path/labels.slp")
     whose message names the missing package and the
     `pip install 'sleap-io[cloud]'` install hint.
 
+!!! note "`gs://` and worker processes"
+    sleap-io reads `gs://`/`gcs://` URLs with `gcsfs.core.GCSFileSystem`, which
+    speaks HTTP only, so a process that loaded labels from `gs://` can start
+    forked workers (PyTorch data loaders, `multiprocessing` with the `"fork"`
+    start method). The class that `fsspec.filesystem("gs")` returns also opens
+    a gRPC channel, and a worker forked from a process that holds one hangs. If
+    your own code opens `gs://` paths before forking, set
+    `GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false` before `gcsfs` is imported, or
+    start workers with `"spawn"` or `"forkserver"`. What gcsfs does over gRPC,
+    such as reading Rapid Storage (zonal) buckets, is not available through
+    sleap-io.
+
 ---
 
 ## Streaming modes & caching
