@@ -54,6 +54,9 @@ _CLOUD_PROTOCOL_TO_PACKAGE = {
     "abfs": "adlfs",
 }
 
+#: Google Cloud Storage schemes, served by :func:`_gcs_filesystem`.
+_GCS_SCHEMES = frozenset({"gs", "gcs"})
+
 #: Hostnames recognized as Google Drive / Docs share links. Detection lives
 #: here (pure stdlib) so it is reachable without importing the heavier
 #: :mod:`sleap_io.io._gdrive` resolver; the resolver re-exports this symbol.
@@ -1042,6 +1045,30 @@ def _identity_headers(headers: dict[str, str] | None) -> dict[str, str]:
     return merged
 
 
+def _gcs_filesystem():
+    """Build the HTTP-only Google Cloud Storage filesystem.
+
+    `fsspec.filesystem("gs")` gives `gcsfs.GCSFileSystem`, which since gcsfs
+    2026.3 is a subclass that also speaks gRPC through `grpc.aio`: it opens a
+    channel when it looks up a bucket's layout. `grpc.aio` does not survive a
+    fork. Its poller thread is only in the parent, so a forked child (a
+    `DataLoader` worker, `multiprocessing` with the "fork" start method) hangs
+    when it frees the filesystem it inherited, which fsspec drops from its
+    instance cache in the child, and when it makes a request of its own.
+
+    The base class speaks HTTP only, which is all that reading an object takes,
+    and a process that used it can fork. It does not read zonal buckets, which
+    gcsfs serves over gRPC.
+
+    Returns:
+        The `gcsfs.core.GCSFileSystem` instance, shared like any fsspec
+        filesystem built without arguments.
+    """
+    from gcsfs.core import GCSFileSystem
+
+    return GCSFileSystem()
+
+
 def _build_fsspec_filesystem(
     scheme: str,
     *,
@@ -1088,8 +1115,11 @@ def _build_fsspec_filesystem(
             skip_instance_cache=True,
         )
 
-    # s3 / gs / gcs / az / abfs: fsspec's per-scheme registry handles auth via
-    # per-scheme kwargs. PR 1 does not forward HTTP headers here.
+    if scheme in _GCS_SCHEMES:
+        return _gcs_filesystem()
+
+    # s3 / az / abfs: fsspec's per-scheme registry handles auth via per-scheme
+    # kwargs. PR 1 does not forward HTTP headers here.
     return fsspec.filesystem(scheme)
 
 
@@ -1283,6 +1313,11 @@ def open_url(
             if cache_storage is not None:
                 _mark_cache_dir(cache_storage)
                 simplecache_opts["cache_storage"] = str(cache_storage)
+            if scheme in _GCS_SCHEMES:
+                # A chained open would build the inner filesystem from fsspec's
+                # registry instead of using `fs` (see :func:`_gcs_filesystem`).
+                cache_fs = fsspec.filesystem("simplecache", fs=fs, **simplecache_opts)
+                return cache_fs.open(url, mode="rb")
             return fsspec.open(
                 f"simplecache::{url}",
                 mode="rb",
@@ -1305,6 +1340,10 @@ def open_url(
             if cache_storage is not None:
                 _mark_cache_dir(cache_storage)
                 options["cache_storage"] = str(cache_storage)
+            if scheme in _GCS_SCHEMES:
+                # As in the ``cache`` branch: wrap `fs`, not a chained open.
+                cache_fs = fsspec.filesystem("filecache", fs=fs, **options)
+                return cache_fs.open(url, mode="rb")
             return fsspec.open(
                 f"filecache::{url}",
                 mode="rb",
