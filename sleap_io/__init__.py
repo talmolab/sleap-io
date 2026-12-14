@@ -60,9 +60,11 @@ __getattr__, __dir__, __all__ = lazy.attach(
         "io.video_reading": [
             "VideoBackend",
             "CropVideoBackend",
+            "get_default_decoder_threads",
             "get_default_frame_timestamps",
             "get_default_image_plugin",
             "get_default_video_plugin",
+            "set_default_decoder_threads",
             "set_default_frame_timestamps",
             "set_default_image_plugin",
             "set_default_video_plugin",

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import sleap_io
+from sleap_io.io import video_reading
 
 # Frames of the synthetic AV1 video: a 24 px bright square on a dark background,
 # moving right by this many pixels per frame.
@@ -239,3 +240,65 @@ def vfr_video_path(request, tmp_path):
     The test is skipped when pyav is missing.
     """
     return write_marker_video(tmp_path / f"vfr.{request.param}", vfr_pts_ms())
+
+
+class ReaderCounter:
+    """Count of the video readers opened and closed (see `reader_counter`).
+
+    Attributes:
+        captures: Every OpenCV capture that was opened, in order.
+        pyav_opened: Number of PyAV readers that were opened.
+        pyav_closed: Number of PyAV readers that were closed.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing opened."""
+        self.captures = []
+        self.pyav_opened = 0
+        self.pyav_closed = 0
+
+    @property
+    def n_opened(self) -> int:
+        """Number of readers opened so far, closed or not."""
+        return len(self.captures) + self.pyav_opened
+
+    @property
+    def n_open(self) -> int:
+        """Number of readers that are open now."""
+        n_captures = sum(capture.isOpened() for capture in self.captures)
+        return n_captures + self.pyav_opened - self.pyav_closed
+
+
+@pytest.fixture
+def reader_counter(monkeypatch):
+    """Count the OpenCV captures and PyAV readers that sleap-io opens and closes.
+
+    The readers are the real ones and read as usual: they are only recorded as they
+    are opened. Captures are kept referenced, so one that is dropped without being
+    released counts as open.
+    """
+    cv2 = pytest.importorskip("cv2")
+    pytest.importorskip("av")
+    counter = ReaderCounter()
+    video_capture = cv2.VideoCapture
+
+    def counted_capture(*args, **kwargs):
+        capture = video_capture(*args, **kwargs)
+        counter.captures.append(capture)
+        return capture
+
+    class CountedPyAVPlugin(video_reading._PyAVPlugin):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            counter.pyav_opened += 1
+            self._counted = True
+
+        def close(self):
+            if getattr(self, "_counted", False):
+                self._counted = False
+                counter.pyav_closed += 1
+            super().close()
+
+    monkeypatch.setattr(cv2, "VideoCapture", counted_capture)
+    monkeypatch.setattr(video_reading, "_PyAVPlugin", CountedPyAVPlugin)
+    return counter

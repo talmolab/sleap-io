@@ -5086,6 +5086,30 @@ class Labels:
             if video.filename.endswith(MediaVideo.EXTS):
                 video.set_video_plugin(plugin)
 
+    def close_videos(self) -> None:
+        """Close the open reader of every video, releasing its decoder and file.
+
+        A video keeps its reader open between frame reads, and each open reader
+        holds memory and threads of its own. Call this when frames will not be read
+        for a while, such as after going through the videos of a large project.
+
+        Unlike `Video.close`, the videos stay open: what is known about them (the
+        shape, the frame rate) is kept, and the next frame read opens the reader
+        again. This is safe to call repeatedly and when no reader is open.
+
+        Source videos of embedded videos are closed too.
+
+        See Also:
+            Video.close: Close a video's backend altogether.
+        """
+        seen = set()
+        for video in self.videos:
+            while video is not None and id(video) not in seen:
+                seen.add(id(video))
+                if video.backend is not None:
+                    video.backend.close()
+                video = video.source_video
+
     def set_video_color_mode(
         self, mode: Literal["grayscale", "rgb", "auto"] = "auto"
     ) -> None:

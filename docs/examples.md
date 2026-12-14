@@ -1232,6 +1232,7 @@ print(sio.get_default_image_plugin())  # "opencv"
     - [`get_default_video_plugin`](formats/#sleap_io.get_default_video_plugin): Get current video backend
     - [`get_default_image_plugin`](formats/#sleap_io.get_default_image_plugin): Get current image backend
     - [`set_default_frame_timestamps`, `get_default_frame_timestamps`](model/video.md#variable-frame-rate-videos): Set or get how frames are found in variable frame rate videos
+    - [`set_default_decoder_threads`, `get_default_decoder_threads`](model/video.md#open-readers-and-decoder-threads): Set or get how many threads each open video is decoded with
 
 ## Segmentation
 

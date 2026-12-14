@@ -10274,3 +10274,90 @@ def test_merge_keeps_embedded_videos_apart_without_source_or_backend():
     base = Labels()
     base.merge(Labels(videos=[embedded("video0/video"), embedded("video0/video")]))
     assert len(base.videos) == 1
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_labels_video_metadata_leaves_no_reader_open(
+    tmp_path, centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Going through the videos of a labels file leaves no video reader open."""
+    n_videos = 4
+    videos = [
+        Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+        for _ in range(n_videos)
+    ]
+    save_slp(Labels(videos=videos), tmp_path / "labels.slp")
+    assert reader_counter.n_open == 0
+
+    # The plugin is not saved with the labels.
+    try:
+        sleap_io.set_default_video_plugin(plugin)
+        labels = load_slp(tmp_path / "labels.slp")
+    finally:
+        sleap_io.set_default_video_plugin(None)
+    n_opened = reader_counter.n_opened
+    assert len(labels.videos) == n_videos
+    for video in labels.videos:
+        assert video.backend.plugin == plugin
+        assert len(video) == 1100
+        assert video.shape == (1100, 384, 384, 1)
+        assert video.fps == 15.0
+        assert "shape=(1100, 384, 384, 1)" in repr(video)
+    assert reader_counter.n_opened == n_opened + n_videos
+    assert reader_counter.n_open == 0
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_labels_close_videos(centered_pair_low_quality_path, plugin, reader_counter):
+    """`close_videos` closes every open reader and leaves the videos usable."""
+    videos = [
+        Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+        for _ in range(3)
+    ]
+    missing = Video(filename="missing.mp4")
+    labels = Labels(videos=[*videos, missing])
+    labels.close_videos()  # Nothing is open yet.
+    assert reader_counter.n_opened == 0
+
+    frames = [video[0] for video in videos]
+    assert reader_counter.n_open == 3
+
+    labels.close_videos()
+    assert reader_counter.n_open == 0
+    labels.close_videos()
+    assert reader_counter.n_open == 0
+
+    # The videos stay open and keep what they know, without opening a reader.
+    n_opened = reader_counter.n_opened
+    for video in videos:
+        assert video.is_open
+        assert video.shape == (1100, 384, 384, 1)
+    assert missing.backend is None
+    assert reader_counter.n_opened == n_opened
+
+    # The next frame read opens the reader again.
+    assert_equal(videos[0][0], frames[0])
+    assert reader_counter.n_open == 1
+    labels.close_videos()
+    assert reader_counter.n_open == 0
+
+
+def test_labels_close_videos_source_and_crop(
+    centered_pair_low_quality_path, reader_counter
+):
+    """`close_videos` closes source videos, where cropped videos read from."""
+    video = Video.from_filename(centered_pair_low_quality_path, plugin="opencv")
+    # The crop reads with the reader of the video it was cropped from.
+    cropped = video.crop((0, 0, 64, 64))
+    source = Video.from_filename(centered_pair_low_quality_path, plugin="opencv")
+    embedded = Video(filename="missing.pkg.slp", source_video=source)
+    labels = Labels(videos=[cropped, embedded])
+    assert cropped[0].shape == (64, 64, 1)
+    assert source[0].shape == (384, 384, 1)
+    assert reader_counter.n_open == 2
+
+    labels.close_videos()
+    assert reader_counter.n_open == 0
+    assert type(cropped.backend) is CropVideoBackend
+    assert cropped[0].shape == (64, 64, 1)
+    assert reader_counter.n_open == 1

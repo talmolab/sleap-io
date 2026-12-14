@@ -215,6 +215,31 @@ Videos cut without re-encoding (`ffmpeg -ss ... -c copy`) and videos that start 
 !!! note
     The `FFMPEG` plugin reads variable frame rate video at a constant frame rate, repeating or dropping frames, so its frames and frame count differ from the other plugins for these videos. Without PyAV installed, the `opencv` plugin seeks by frame rate as before, so **the same index can return different frames of these videos on machines with and without PyAV**. Install PyAV on both, or set `frame_timestamps="off"` on both.
 
+### Open readers and decoder threads
+
+A media video keeps its reader (an OpenCV capture or a PyAV container) open between frame reads, so that reading consecutive frames is fast. Each open reader has its own decoder threads and buffers: by default one thread per CPU core, up to 16, which is tens of megabytes per open video.
+
+Asking about a video does not leave a reader open. `len(video)`, `video.shape`, `video.fps` and `repr(video)` open the reader the first time if they have to, keep the answer, and close it again, unless frames were already being read from it. Only reading frames keeps a reader open. The exception is a video at a URL, which is fetched again every time it is opened: its reader stays open after the first of these, until you close it.
+
+To close the readers of every video of a project, after going through its videos for example:
+
+```python
+labels.close_videos()
+```
+
+The videos stay usable: the next frame read opens the reader again. `video.close()` goes further and drops the backend of one video.
+
+When many videos are open at once, fewer decoder threads per video save memory, at the cost of slower decoding of each:
+
+```python
+sio.set_default_decoder_threads(2)     # for every reader opened afterwards
+sio.set_default_decoder_threads(None)  # back to the library defaults
+
+video = sio.load_video("video.mp4", decoder_threads=1)  # for one video
+```
+
+`0` lets the decoder choose, which is also what happens when nothing is set. The default applies to the `opencv` and `pyav` plugins in this process, when a reader is opened; a reader that is already open keeps its threads until it is closed. A number given for one video lasts until that video is closed and opened again. A pickled video takes the default in use with it, so it decodes with the same number of threads in a worker process that has no default of its own.
+
 ### GPU decoding with NVDEC
 
 [`NVDECVideoReader`](#sleap_io.NVDECVideoReader) decodes a local video on an NVIDIA GPU. It needs [PyNvVideoCodec](https://pypi.org/project/PyNvVideoCodec/) and PyTorch with CUDA, neither of which sleap-io installs. It is a separate reader, not a `Video` backend: frames are read in order, either as CUDA tensors or into a NumPy buffer.
