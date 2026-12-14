@@ -4725,13 +4725,34 @@ def test_mediavideo_metadata_closes_reader_without_keep_open(
 ):
     """With `keep_open=False`, readers opened for metadata are released at once."""
     backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin, keep_open=False)
-    assert backend.num_frames == 1100
     assert backend.fps == 15.0
+    assert backend.num_frames == 1100
     assert backend.shape == (1100, 384, 384, 1)
     assert backend[0].shape == (384, 384, 1)
     assert reader_counter.n_opened > 0
     assert reader_counter.n_open == 0
     assert backend._open_reader is None
+
+
+@pytest.mark.parametrize("keep_open", [True, False])
+def test_mediavideo_reader_opencv(
+    centered_pair_low_quality_path, keep_open, reader_counter
+):
+    """`reader` gives the kept reader, or a new one that the caller releases."""
+    backend = MediaVideo(
+        centered_pair_low_quality_path, plugin="opencv", keep_open=keep_open
+    )
+    reader = backend.reader
+    assert reader.isOpened()
+    assert (backend._open_reader is reader) == keep_open
+    assert reader_counter.n_opened == 1
+
+    if keep_open:
+        assert backend.reader is reader
+        backend.close()
+    else:
+        reader.release()
+    assert reader_counter.n_open == 0
 
 
 @pytest.mark.parametrize("plugin", ["opencv", "pyav"])
