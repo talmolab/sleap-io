@@ -4917,6 +4917,199 @@ def test_pyav_reader_closes_once(centered_pair_low_quality_path):
     backend.close()
 
 
+def test_mediavideo_url_metadata_keeps_reader(
+    httpserver, centered_pair_low_quality_path, reader_counter
+):
+    """A video at a URL keeps the reader of a metadata read: it is slow to reopen."""
+    url = _serve_video(httpserver, centered_pair_low_quality_path, "/video.mp4")
+    backend = VideoBackend.from_filename(url)
+    assert backend.shape == (1100, 384, 384, 1)
+    assert backend.fps == 15.0
+    reader = backend._open_reader
+    assert reader is not None
+
+    assert backend[0].shape == (384, 384, 1)
+    assert backend._open_reader is reader
+    assert reader_counter.n_opened == 1
+    backend.close()
+    assert reader_counter.n_open == 0
+
+
+class _GatedMediaVideo(MediaVideo):
+    """A `MediaVideo` whose reads wait at gates, to order the reads of two threads.
+
+    `gates` maps `(thread name, point)` to a pair of events: when that thread gets
+    to that point, right after reading a frame, it sets the first event and waits
+    for the second. The points are "test_frame" and "frame".
+    """
+
+    def _wait_at(self, point: str) -> None:
+        reached, go = self.gates.get(
+            (threading.current_thread().name, point), (None, None)
+        )
+        if reached is not None and not reached.is_set():
+            reached.set()
+            assert go.wait(60)
+
+    def read_test_frame(self) -> np.ndarray:
+        img = super().read_test_frame()
+        self._wait_at("test_frame")
+        return img
+
+    def _read_frame(self, frame_idx: int) -> np.ndarray:
+        img = super()._read_frame(frame_idx)
+        self._wait_at("frame")
+        return img
+
+
+def _run_gated(backend: _GatedMediaVideo, name: str, point: str, read) -> tuple:
+    """Start `read(backend)` on a thread that waits at `point`, once it is there.
+
+    Returns the thread, the event that lets it go on, and a dict that gets the
+    result of the read or the error it raised.
+    """
+    reached, go, outcome = threading.Event(), threading.Event(), {}
+    backend.gates[(name, point)] = (reached, go)
+
+    def target() -> None:
+        try:
+            outcome["result"] = read(backend)
+        except BaseException as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=target, name=name)
+    thread.start()
+    assert reached.wait(60)
+    return thread, go, outcome
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_metadata_keeps_reader_of_other_thread(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """A metadata read does not close the reader a frame read on another thread uses."""
+    reference = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    expected = reference[1]
+    reference.close()
+    n_opened = reader_counter.n_opened
+    backend = _GatedMediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    backend.gates = {}
+    gos = []
+    try:
+        # A metadata read opens the reader, and is still under way...
+        meta, meta_go, meta_outcome = _run_gated(
+            backend, "meta", "test_frame", lambda backend: backend.img_shape
+        )
+        gos.append(meta_go)
+        reader = backend._open_reader
+        assert reader is not None
+        # ...when a frame read starts on another thread, with that reader.
+        frames, frames_go, frames_outcome = _run_gated(
+            backend, "frames", "frame", lambda backend: backend.get_frame(1)
+        )
+        gos.append(frames_go)
+
+        # The metadata read ends first: the reader is in use, so it stays open.
+        meta_go.set()
+        meta.join(60)
+        assert meta_outcome == {"result": (384, 384, 1)}
+        assert backend._open_reader is reader
+        assert reader_counter.n_open == 1
+
+        frames_go.set()
+        frames.join(60)
+    finally:
+        for go in gos:
+            go.set()
+    assert_equal(frames_outcome["result"], expected)
+    # It was used to read frames, so it is kept like any reader that was.
+    assert backend._open_reader is reader
+    assert reader_counter.n_opened == n_opened + 1
+    assert backend._reader_holds == 0
+    backend.close()
+    assert reader_counter.n_open == 0
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_metadata_on_two_threads_closes_reader_last(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Of two metadata reads at once, the one that ends last closes the reader."""
+    backend = _GatedMediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    backend.gates = {}
+    gos = []
+    try:
+        first, first_go, first_outcome = _run_gated(
+            backend, "first", "test_frame", lambda backend: backend.img_shape
+        )
+        gos.append(first_go)
+        reader = backend._open_reader
+        second, second_go, second_outcome = _run_gated(
+            backend, "second", "test_frame", lambda backend: backend.img_shape
+        )
+        gos.append(second_go)
+
+        first_go.set()
+        first.join(60)
+        assert first_outcome == {"result": (384, 384, 1)}
+        assert backend._open_reader is reader
+        assert reader_counter.n_open == 1
+
+        second_go.set()
+        second.join(60)
+    finally:
+        for go in gos:
+            go.set()
+    assert second_outcome == {"result": (384, 384, 1)}
+    assert backend._open_reader is None
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 0
+
+
+def test_reader_locks_reset(centered_pair_low_quality_path):
+    """The locks of the reader bookkeeping are replaced by unlocked ones."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
+    lock = video_reading._reader_lock(backend)
+    assert video_reading._reader_lock(backend) is lock
+    with lock:
+        video_reading._reset_reader_locks()
+        assert video_reading._reader_lock(backend) is not lock
+        assert backend.shape == (1100, 384, 384, 1)
+    assert backend._open_reader is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork is only safe on Linux")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_reader_lock_held_at_fork(centered_pair_low_quality_path):
+    """A forked child reads a video whose reader lock was held when it forked.
+
+    Another thread can be in the middle of a read when the process forks. The
+    child gets the lock as it was, with no thread left to release it.
+    """
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
+    with video_reading._reader_lock(backend):
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - runs in the child
+            code = 1
+            try:
+                if backend.shape == (1100, 384, 384, 1):
+                    code = 0
+            finally:
+                os._exit(code)
+
+    deadline = time.monotonic() + 60
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            pytest.fail("the forked child hung on a reader lock held at the fork")
+        time.sleep(0.05)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
 @pytest.fixture
 def reset_default_decoder_threads():
     """Clear the default number of decoder threads after a test that sets it."""

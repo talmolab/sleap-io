@@ -1139,22 +1139,57 @@ def _restore_fields(instance: object, state: dict) -> None:
         object.__setattr__(instance, field.name, default)
 
 
+def _make_reader_locks() -> tuple[threading.Lock, ...]:
+    """Make the locks that guard the reader bookkeeping of backends."""
+    return tuple(threading.Lock() for _ in range(64))
+
+
+# A backend cannot hold a lock of its own: backends are pickled and copied field by
+# field, and a lock can be neither. So backends share these, each always using the
+# same one (see `_reader_lock`).
+_READER_LOCKS = _make_reader_locks()
+
+
+def _reset_reader_locks() -> None:
+    """Replace the reader locks, which a forked process may have copied locked."""
+    global _READER_LOCKS
+    _READER_LOCKS = _make_reader_locks()
+
+
+if hasattr(os, "register_at_fork"):  # pragma: no branch - not on Windows
+    os.register_at_fork(after_in_child=_reset_reader_locks)
+
+
+def _reader_lock(owner: VideoBackend) -> threading.Lock:
+    """Return the lock for the reader bookkeeping of the backend that owns a reader.
+
+    It guards `_reader_holds` and `_close_reader_when_idle`, and the closing of the
+    reader that they decide on, against frame and metadata reads on other threads.
+    """
+    return _READER_LOCKS[(id(owner) >> 4) % len(_READER_LOCKS)]
+
+
 def _keeps_reader(method):
     """Make a method that reads frames keep the reader it opens.
 
     While the method runs, what it calls to learn about the video (the shape, the
     number of frames) leaves the reader open for the frames that are read next,
-    instead of closing it as `_closes_new_reader` otherwise would.
+    instead of closing it as `_closes_new_reader` otherwise would. That also holds
+    for a metadata read under way on another thread: the reader it opened is now
+    used for frames, so it is kept.
     """
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         owner = self._reader_owner()
-        owner._reader_holds += 1
+        with _reader_lock(owner):
+            owner._reader_holds += 1
+            owner._close_reader_when_idle = False
         try:
             return method(self, *args, **kwargs)
         finally:
-            owner._reader_holds -= 1
+            with _reader_lock(owner):
+                owner._reader_holds -= 1
 
     return wrapper
 
@@ -1164,26 +1199,33 @@ def _closes_new_reader(method):
 
     A kept-open reader (a decoder with its own threads and buffers, or an open
     file) is only worth its memory while frames are read. So when the method opens
-    one just to answer a question about the video, it is closed again on the way
-    out. A reader that was open before the call is left open, as is one opened
-    while frames are being read (see `_keeps_reader`).
+    one just to answer a question about the video, it is closed again once no read
+    of the backend is under way any more. A reader that was open before the call
+    is left open, as is one that frames were read with in the meantime, on this
+    thread or another (see `_keeps_reader`), and one that is slow to open again
+    (see `VideoBackend._reopens_cheaply`).
 
-    This is not locked. What these methods find is cached, so a backend that
-    several threads read frames from should have its shape read before they start.
+    The bookkeeping is locked, so a reader is never closed while another thread
+    is in a frame or metadata read of the same backend. The reader itself is no
+    safer than before: threads that read frames from one backend at the same
+    time share it.
     """
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         owner = self._reader_owner()
-        if owner._reader_holds or owner._open_reader is not None:
-            return method(self, *args, **kwargs)
-        # Held so that the methods this one calls share one reader.
-        owner._reader_holds += 1
+        with _reader_lock(owner):
+            if owner._reader_holds == 0 and owner._open_reader is None:
+                owner._close_reader_when_idle = owner._reopens_cheaply()
+            owner._reader_holds += 1
         try:
             return method(self, *args, **kwargs)
         finally:
-            owner._reader_holds -= 1
-            owner._close_reader()
+            with _reader_lock(owner):
+                owner._reader_holds -= 1
+                if owner._reader_holds == 0 and owner._close_reader_when_idle:
+                    owner._close_reader_when_idle = False
+                    owner._close_reader()
 
     return wrapper
 
@@ -1215,9 +1257,13 @@ class VideoBackend:
     _cached_shape: tuple[int, int, int, int] | None = None
     _open_reader: object | None = None
     _fps: float | None = None
-    # How many frame reads (or metadata reads that opened the reader) are under way.
-    # A reader opened meanwhile is not closed by `_closes_new_reader`.
+    # How many frame and metadata reads are under way, on any thread, and whether
+    # to close the reader when the last of them ends: set by a metadata read that
+    # starts with no reader open, cleared by a frame read (see `_closes_new_reader`).
     _reader_holds: int = attrs.field(default=0, init=False, repr=False, eq=False)
+    _close_reader_when_idle: bool = attrs.field(
+        default=False, init=False, repr=False, eq=False
+    )
 
     @property
     def fps(self) -> float | None:
@@ -1258,6 +1304,7 @@ class VideoBackend:
         state = {a.name: getattr(self, a.name) for a in attr.fields(type(self))}
         state["_open_reader"] = None
         state["_reader_holds"] = 0
+        state["_close_reader_when_idle"] = False
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -1280,6 +1327,14 @@ class VideoBackend:
     def _reader_owner(self) -> VideoBackend:
         """Return the backend whose reader this one reads frames with (itself)."""
         return self
+
+    def _reopens_cheaply(self) -> bool:
+        """Whether a reader opened for a metadata read is closed again after it.
+
+        Subclasses say no when opening the reader a second time, for the frames
+        that are usually read next, costs more than keeping it open.
+        """
+        return True
 
     def _close_reader(self) -> None:
         """Close the cached open reader, if any, and nothing else."""
@@ -1585,7 +1640,8 @@ class VideoBackend:
         cached and returned on subsequent calls.
 
         If the video reader has to be opened for this (to read a frame, say), it is
-        closed again afterwards, unless it was open before or frames are being read.
+        closed again afterwards, unless it was open before, frames are being read,
+        or the video is at a URL (where opening it again means fetching it again).
         """
         if self._cached_shape is not None:
             return self._cached_shape
@@ -1993,6 +2049,14 @@ class MediaVideo(VideoBackend):
             )
             self._frame_ts_checked = True
         return self._frame_ts
+
+    def _reopens_cheaply(self) -> bool:
+        """Whether the video is a local file, which takes milliseconds to open.
+
+        A video at a URL is fetched again each time it is opened, so its reader
+        is kept after a metadata read. Close it with `close` when it is not needed.
+        """
+        return not _remote._is_url(self.filename)
 
     def _decoder_threads(self) -> int | None:
         """Number of threads to decode with, or None to leave it to the library."""

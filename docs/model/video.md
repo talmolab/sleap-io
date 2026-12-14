@@ -219,7 +219,7 @@ Videos cut without re-encoding (`ffmpeg -ss ... -c copy`) and videos that start 
 
 A media video keeps its reader (an OpenCV capture or a PyAV container) open between frame reads, so that reading consecutive frames is fast. Each open reader has its own decoder threads and buffers: by default one thread per CPU core, up to 16, which is tens of megabytes per open video.
 
-Asking about a video does not leave a reader open. `len(video)`, `video.shape`, `video.fps` and `repr(video)` open the reader the first time if they have to, keep the answer, and close it again, unless frames were already being read from it. Only reading frames keeps a reader open.
+Asking about a video does not leave a reader open. `len(video)`, `video.shape`, `video.fps` and `repr(video)` open the reader the first time if they have to, keep the answer, and close it again, unless frames were already being read from it. Only reading frames keeps a reader open. The exception is a video at a URL, which is fetched again every time it is opened: its reader stays open after the first of these, until you close it.
 
 To close the readers of every video of a project, after going through its videos for example:
 
