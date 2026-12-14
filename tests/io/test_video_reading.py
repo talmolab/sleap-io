@@ -9,6 +9,7 @@ import signal
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import attrs
@@ -5232,24 +5233,101 @@ def test_mediavideo_decoder_threads_ffmpeg(
 def test_mediavideo_decoder_threads_pickle(
     centered_pair_low_quality_path, reset_default_decoder_threads
 ):
-    """A pickled backend takes the default number of decoder threads with it."""
-    backend = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
-    assert pickle.loads(pickle.dumps(backend)).decoder_threads is None
+    """A copy of a backend equals it and follows the default of this process."""
+    path = centered_pair_low_quality_path
+    backend = MediaVideo(path, plugin="opencv")
+    library_default = MediaVideo(path, plugin="opencv")
+    library_default[0]
+    assert pickle.loads(pickle.dumps(backend)) == backend
 
     set_default_decoder_threads(2)
-    restored = pickle.loads(pickle.dumps(backend))
-    assert backend.decoder_threads is None
-    assert restored.decoder_threads == 2
+    for restored in (pickle.loads(pickle.dumps(backend)), copy.deepcopy(backend)):
+        assert restored.decoder_threads is None
+        assert restored == backend
+        restored[0]
+        assert _decoder_threads_in_use(restored) == 2
+        # Clearing the default reaches the copy as it does the original.
+        restored.close()
+        set_default_decoder_threads(None)
+        restored[0]
+        assert _decoder_threads_in_use(restored) == _decoder_threads_in_use(
+            library_default
+        )
+        restored.close()
+        set_default_decoder_threads(2)
 
     backend.decoder_threads = 1
     assert copy.deepcopy(backend).decoder_threads == 1
+    assert copy.deepcopy(backend) == backend
+    library_default.close()
 
-    # A backend pickled before there was `decoder_threads` gets the default.
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_decoder_threads_from_other_process(
+    centered_pair_low_quality_path, plugin, reset_default_decoder_threads
+):
+    """A backend pickled in another process brings the default it had there."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    set_default_decoder_threads(2)
     state = backend.__getstate__()
-    for name in ("decoder_threads", "_num_frames", "_reader_holds"):
+    assert state["_pickled_decoder_threads"] == (os.getpid(), 2)
+    # As if pickled by another process, and unpickled in one without a default.
+    state["_pickled_decoder_threads"] = (os.getpid() + 1, 2)
+    set_default_decoder_threads(None)
+    restored = MediaVideo.__new__(MediaVideo)
+    restored.__setstate__(state)
+    assert restored.decoder_threads is None
+    assert restored[0].shape == (384, 384, 1)
+    assert _decoder_threads_in_use(restored) == 2
+    # Pickled again from here, it keeps what it brought.
+    assert restored.__getstate__()["_pickled_decoder_threads"] == (os.getpid() + 1, 2)
+
+    # A default set in this process wins, as does a number chosen for the backend.
+    for n, chosen in ((1, None), (1, 4)):
+        restored.close()
+        set_default_decoder_threads(n)
+        restored.decoder_threads = chosen
+        assert restored[0].shape == (384, 384, 1)
+        assert _decoder_threads_in_use(restored) == (chosen or n)
+    restored.close()
+
+
+def test_mediavideo_state_without_new_fields(centered_pair_low_quality_path):
+    """A backend pickled before these fields existed gets their defaults."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
+    state = backend.__getstate__()
+    for name in (
+        "decoder_threads",
+        "_pickled_decoder_threads",
+        "_num_frames",
+        "_reader_holds",
+        "_close_reader_when_idle",
+    ):
         del state[name]
     old = MediaVideo.__new__(MediaVideo)
     old.__setstate__(state)
     assert old.decoder_threads is None
+    assert old == backend
     assert old.shape == (1100, 384, 384, 1)
     assert old._open_reader is None
+
+
+def test_mediavideo_decoder_threads_old_opencv(
+    centered_pair_low_quality_path, monkeypatch, reader_counter
+):
+    """An OpenCV without `CAP_PROP_N_THREADS` reads with its own number of threads."""
+    frame = MediaVideo(centered_pair_low_quality_path, plugin="opencv")[0]
+    n_opened = reader_counter.n_opened
+    monkeypatch.delattr(cv2, "CAP_PROP_N_THREADS")
+    backend = MediaVideo(
+        centered_pair_low_quality_path, plugin="opencv", decoder_threads=1
+    )
+    with pytest.warns(UserWarning, match="cannot set the number of decoder threads"):
+        assert_equal(backend[0], frame)
+    assert reader_counter.n_opened == n_opened + 1
+
+    # Without a number of threads there is nothing to warn about.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        default = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
+        assert_equal(default[0], frame)

@@ -1969,6 +1969,6 @@ def test_video_decoder_threads(centered_pair_low_quality_path, plugin):
     try:
         sio.set_default_decoder_threads(1)
         np.testing.assert_array_equal(video[0], default[0])
-        assert pickle.loads(pickle.dumps(video)).backend.decoder_threads == 1
+        assert pickle.loads(pickle.dumps(video)).backend.decoder_threads is None
     finally:
         sio.set_default_decoder_threads(None)

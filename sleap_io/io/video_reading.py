@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import urllib.parse
+import warnings
 from io import BytesIO
 from pathlib import Path
 
@@ -684,7 +685,7 @@ def set_default_decoder_threads(n: int | None) -> None:
     (until the video is closed and opened again). A reader that is already open
     keeps its threads until it is closed (see `Labels.close_videos`). A pickled
     video takes the current default with it, so it decodes with the same number of
-    threads in worker processes.
+    threads in a worker process that has no default of its own.
 
     Args:
         n: Number of decoder threads per open video. 0 lets the decoder choose (one
@@ -1995,6 +1996,12 @@ class MediaVideo(VideoBackend):
     _opencv_in_order: bool = attrs.field(
         default=False, init=False, repr=False, eq=False
     )
+    # The default number of decoder threads in use when the backend was pickled,
+    # and the process that pickled it, as `(pid, n)`. Not part of `decoder_threads`,
+    # so that a copy still equals the original and follows the default here.
+    _pickled_decoder_threads: tuple[int, int] | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
+    )
     # What `num_frames` found, kept because finding it can open the video.
     _num_frames: int | None = attrs.field(
         default=None, init=False, repr=False, eq=False
@@ -2015,15 +2022,15 @@ class MediaVideo(VideoBackend):
         self.frame_timestamps = _resolve_frame_timestamps(self.frame_timestamps)
 
     def __getstate__(self) -> dict:
-        """Return state for pickling/deepcopy, with the decoder threads settled.
+        """Return state for pickling/deepcopy, with the default decoder threads.
 
         The process-wide default of `decoder_threads` may differ where the video is
         unpickled (a worker process starts without it), so the one in use here goes
-        with the video.
+        with the video, for processes other than this one (see `_decoder_threads`).
         """
         state = super(MediaVideo, self).__getstate__()
-        if state["decoder_threads"] is None:
-            state["decoder_threads"] = _default_decoder_threads
+        if _default_decoder_threads is not None:
+            state["_pickled_decoder_threads"] = (os.getpid(), _default_decoder_threads)
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -2059,10 +2066,19 @@ class MediaVideo(VideoBackend):
         return not _remote._is_url(self.filename)
 
     def _decoder_threads(self) -> int | None:
-        """Number of threads to decode with, or None to leave it to the library."""
+        """Number of threads to decode with, or None to leave it to the library.
+
+        The number chosen for this backend, else the default of this process, else
+        the default that came with the backend from the process that pickled it.
+        """
         if self.decoder_threads is not None:
             return self.decoder_threads
-        return _default_decoder_threads
+        if _default_decoder_threads is not None:
+            return _default_decoder_threads
+        pickled = self._pickled_decoder_threads
+        if pickled is not None and pickled[0] != os.getpid():
+            return pickled[1]
+        return None
 
     def _imopen(self):
         """Open the video with imageio, passing the pyav plugin the timestamps."""
@@ -2078,6 +2094,13 @@ class MediaVideo(VideoBackend):
     def _open_capture(self) -> cv2.VideoCapture:
         """Open the video with OpenCV, with the chosen number of decoder threads."""
         n_threads = self._decoder_threads()
+        if n_threads is not None and not hasattr(cv2, "CAP_PROP_N_THREADS"):
+            warnings.warn(
+                "This version of OpenCV cannot set the number of decoder threads "
+                "(it has no CAP_PROP_N_THREADS), so `decoder_threads` is ignored by "
+                "the opencv plugin. Update opencv-python, or use the pyav plugin."
+            )
+            n_threads = None
         if n_threads is None:
             return cv2.VideoCapture(self.filename)
         # The thread count can only be given when the capture is opened.
