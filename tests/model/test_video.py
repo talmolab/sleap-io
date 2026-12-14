@@ -1890,3 +1890,61 @@ def test_video_frame_timestamps_reset(centered_pair_low_quality_path):
     video.close()
     video.open()
     assert video.backend.frame_timestamps == "auto"
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_video_metadata_closes_reader(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Metadata of a video opens its reader once and does not leave it open."""
+    video = Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+    assert reader_counter.n_opened == 0
+
+    assert len(video) == 1100
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 0
+
+    assert video.shape == (1100, 384, 384, 1)
+    assert video.fps == 15.0
+    assert video.grayscale is True
+    assert video.frame_to_seconds(15) == 1.0
+    assert "shape=(1100, 384, 384, 1)" in repr(video)
+    assert "shape=(1100, 384, 384, 1)" in str(video)
+    assert copy.deepcopy(video).backend_metadata["shape"] == (1100, 384, 384, 1)
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 0
+    assert video.backend._open_reader is None
+
+    # Closing a video that was never read from opens nothing either.
+    video.close()
+    assert video.shape == (1100, 384, 384, 1)
+    assert reader_counter.n_opened == 1
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_video_frame_reads_keep_reader(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Frame reads keep the reader open, also when metadata is read in between."""
+    video = Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+    assert video.shape == (1100, 384, 384, 1)
+    assert reader_counter.n_open == 0
+
+    frame = video[0]
+    reader = video.backend._open_reader
+    assert reader_counter.n_open == 1
+    for _ in range(2):
+        assert len(video) == 1100
+        assert video.fps == 15.0
+        assert "shape=(1100, 384, 384, 1)" in repr(video)
+        assert video[1].shape == (384, 384, 1)
+        assert video.get_frame(2).shape == (384, 384, 1)
+        assert video.read_batch([3, 4]).shape == (2, 384, 384, 1)
+    assert video.backend._open_reader is reader
+    assert reader_counter.n_opened == 2
+    assert reader_counter.n_open == 1
+
+    video.close()
+    assert reader_counter.n_open == 0
+    np.testing.assert_array_equal(video[0], frame)
+    assert reader_counter.n_open == 1

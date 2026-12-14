@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import os
 import re
@@ -104,6 +105,18 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
         extracting the luminance Y plane directly for grayscale reads and returning
         C-contiguous uint8 arrays with exact row-stride handling.
         """
+
+        def close(self) -> None:
+            """Close the video, once.
+
+            imageio closes a reader again when it is collected, and every close
+            runs a full garbage collection, which takes tens of milliseconds in a
+            large process.
+            """
+            if self.__dict__.get("_closed", False):
+                return
+            self.__dict__["_closed"] = True
+            super().close()
 
         def read(self, *, thread_type: str | None = None, **kwargs) -> np.ndarray:
             """Read frame(s), applying `thread_type` safely when supported."""
@@ -1055,6 +1068,55 @@ def _restore_fields(instance: object, state: dict) -> None:
         object.__setattr__(instance, field.name, default)
 
 
+def _keeps_reader(method):
+    """Make a method that reads frames keep the reader it opens.
+
+    While the method runs, what it calls to learn about the video (the shape, the
+    number of frames) leaves the reader open for the frames that are read next,
+    instead of closing it as `_closes_new_reader` otherwise would.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        owner = self._reader_owner()
+        owner._reader_holds += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            owner._reader_holds -= 1
+
+    return wrapper
+
+
+def _closes_new_reader(method):
+    """Make a method that reads metadata close the reader it had to open.
+
+    A kept-open reader (a decoder with its own threads and buffers, or an open
+    file) is only worth its memory while frames are read. So when the method opens
+    one just to answer a question about the video, it is closed again on the way
+    out. A reader that was open before the call is left open, as is one opened
+    while frames are being read (see `_keeps_reader`).
+
+    This is not locked. What these methods find is cached, so a backend that
+    several threads read frames from should have its shape read before they start.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        owner = self._reader_owner()
+        if owner._reader_holds or owner._open_reader is not None:
+            return method(self, *args, **kwargs)
+        # Held so that the methods this one calls share one reader.
+        owner._reader_holds += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            owner._reader_holds -= 1
+            owner._close_reader()
+
+    return wrapper
+
+
 @attrs.define
 class VideoBackend:
     """Base class for video backends.
@@ -1082,6 +1144,9 @@ class VideoBackend:
     _cached_shape: tuple[int, int, int, int] | None = None
     _open_reader: object | None = None
     _fps: float | None = None
+    # How many frame reads (or metadata reads that opened the reader) are under way.
+    # A reader opened meanwhile is not closed by `_closes_new_reader`.
+    _reader_holds: int = attrs.field(default=0, init=False, repr=False, eq=False)
 
     @property
     def fps(self) -> float | None:
@@ -1121,6 +1186,7 @@ class VideoBackend:
 
         state = {a.name: getattr(self, a.name) for a in attr.fields(type(self))}
         state["_open_reader"] = None
+        state["_reader_holds"] = 0
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -1138,6 +1204,14 @@ class VideoBackend:
         additional handles (e.g. :class:`HDF5Video`'s URL file-like) override
         this and call ``super().close()``.
         """
+        self._close_reader()
+
+    def _reader_owner(self) -> VideoBackend:
+        """Return the backend whose reader this one reads frames with (itself)."""
+        return self
+
+    def _close_reader(self) -> None:
+        """Close the cached open reader, if any, and nothing else."""
         reader = self._open_reader
         self._open_reader = None
         if reader is None:
@@ -1389,6 +1463,7 @@ class VideoBackend:
         """
         return self._read_frame(0)
 
+    @_closes_new_reader
     def detect_grayscale(self, test_img: np.ndarray | None = None) -> bool:
         """Detect whether the video is grayscale.
 
@@ -1416,6 +1491,7 @@ class VideoBackend:
         raise NotImplementedError
 
     @property
+    @_closes_new_reader
     def img_shape(self) -> tuple[int, int, int]:
         """Shape of a single frame in the video."""
         test_img = self.read_test_frame()
@@ -1436,13 +1512,20 @@ class VideoBackend:
         On first call, this will defer to `num_frames` and `img_shape` to determine the
         full shape. This call may be expensive for some subclasses, so the result is
         cached and returned on subsequent calls.
+
+        If the video reader has to be opened for this (to read a frame, say), it is
+        closed again afterwards, unless it was open before or frames are being read.
         """
         if self._cached_shape is not None:
             return self._cached_shape
-        else:
-            shape = (self.num_frames,) + self.img_shape
-            self._cached_shape = shape
-            return shape
+        return self._read_shape()
+
+    @_closes_new_reader
+    def _read_shape(self) -> tuple[int, int, int, int]:
+        """Work out the shape of the video and cache it."""
+        shape = (self.num_frames,) + self.img_shape
+        self._cached_shape = shape
+        return shape
 
     @property
     def frames(self) -> int:
@@ -1502,6 +1585,7 @@ class VideoBackend:
         return int(height), int(width)
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def get_frame(self, frame_idx: int, downscale: int = 1) -> np.ndarray:
         """Read a single frame from the video.
 
@@ -1554,6 +1638,7 @@ class VideoBackend:
         return img
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def get_frames(self, frame_inds: list[int]) -> np.ndarray:
         """Read a list of frames from the video.
 
@@ -1617,6 +1702,7 @@ class VideoBackend:
         return self.get_frames(list(frame_inds))
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def read_batch_into(self, frame_inds, out: np.ndarray) -> np.ndarray:
         """Read `frame_inds` into a preallocated `(>=N, H, W, C)` array `out`.
 
@@ -1662,6 +1748,7 @@ class VideoBackend:
         np.copyto(out[:n], imgs)
         return out[:n]
 
+    @_keeps_reader
     def __getitem__(self, ind: int | list[int] | slice) -> np.ndarray:
         """Return a single frame or a list of frames from the video.
 
@@ -1768,6 +1855,10 @@ class MediaVideo(VideoBackend):
     # Set when the times OpenCV reports turn out not to be those of the frames.
     _opencv_in_order: bool = attrs.field(
         default=False, init=False, repr=False, eq=False
+    )
+    # What `num_frames` found, kept because finding it can open the video.
+    _num_frames: int | None = attrs.field(
+        default=None, init=False, repr=False, eq=False
     )
 
     @plugin.validator
@@ -1913,12 +2004,31 @@ class MediaVideo(VideoBackend):
         be evenly spaced in time, this is the number of timestamps in the file when
         pyav is installed, which reading every frame confirms. Otherwise it is the
         count in the header, or an estimate from the duration and frame rate.
+
+        It is found once and kept. A reader opened to find it is closed again,
+        unless it was open before or frames are being read.
         """
+        if self._num_frames is None:
+            self._num_frames = self._read_num_frames()
+        return self._num_frames
+
+    @_closes_new_reader
+    def _read_num_frames(self) -> int:
+        """Find the number of frames in the video (see `num_frames`)."""
         timestamps = self._timestamps()
         if timestamps is not None:
             return len(timestamps)
         if self.plugin == "opencv":
-            return int(self.reader.get(cv2.CAP_PROP_FRAME_COUNT))
+            reader, should_release = self._opencv_get_reader()
+            try:
+                if self._fps is None:
+                    # While the video is open: `fps` would open it again.
+                    fps = reader.get(cv2.CAP_PROP_FPS)
+                    self._fps = fps if fps > 0 else None
+                return int(reader.get(cv2.CAP_PROP_FRAME_COUNT))
+            finally:
+                if should_release:
+                    reader.release()
         if self.plugin == "pyav" and "av" in sys.modules:
             # Read the container header directly: imageio's `improps` reports 0
             # frames for containers without a frame count (MKV, WebM) and collects
@@ -1933,10 +2043,13 @@ class MediaVideo(VideoBackend):
         props = iio.improps(self.filename, plugin=self.plugin)
         n_frames = props.n_images
         if np.isinf(n_frames):
-            legacy_reader = self.reader.legacy_get_reader()
             # Note: This might be super slow for some videos, so maybe we should
             # defer evaluation of this or give the user control over it.
-            n_frames = legacy_reader.count_frames()
+            if self.keep_open:
+                n_frames = self.reader.legacy_get_reader().count_frames()
+            else:
+                with self._imopen() as reader:
+                    n_frames = reader.legacy_get_reader().count_frames()
         return n_frames
 
     def _exact_num_frames(self) -> int | None:
@@ -1986,7 +2099,11 @@ class MediaVideo(VideoBackend):
         # Return cached/explicit value if set
         if self._fps is not None:
             return self._fps
+        return self._read_fps()
 
+    @_closes_new_reader
+    def _read_fps(self) -> float | None:
+        """Read the frame rate from the video container and cache it (see `fps`)."""
         # Read from container metadata and cache the result so repeated access
         # is O(1). This matters most for the remote (URL) path: ``av.open`` over
         # http does not use Range requests, so each uncached read re-streams the
@@ -1997,7 +2114,12 @@ class MediaVideo(VideoBackend):
         # ``Video.replace_filename``), so caching is safe.
         try:
             if self.plugin == "opencv":
-                fps = self.reader.get(cv2.CAP_PROP_FPS)
+                reader, should_release = self._opencv_get_reader()
+                try:
+                    fps = reader.get(cv2.CAP_PROP_FPS)
+                finally:
+                    if should_release:
+                        reader.release()
                 rate = fps if fps > 0 else None
             elif (self.plugin == "pyav" and "av" in sys.modules) or _remote._is_url(
                 self.filename
@@ -2291,6 +2413,7 @@ class MediaVideo(VideoBackend):
             return _read_from(reader)
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def read_batch_into(self, frame_inds, out: np.ndarray) -> np.ndarray:
         """Decode `frame_inds` directly into preallocated `(>=N, H, W, C)` `out`.
 
@@ -2427,6 +2550,7 @@ class MediaVideo(VideoBackend):
         return out[:n]
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def get_frame(self, frame_idx: int, downscale: int = 1) -> np.ndarray:
         """Read a single frame, using fast grayscale paths when `grayscale=True`."""
         if downscale not in (1, 2, 4, 8):
@@ -2444,6 +2568,7 @@ class MediaVideo(VideoBackend):
         return super(MediaVideo, self).get_frame(frame_idx, downscale=downscale)
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def get_frames(self, frame_inds: list[int]) -> np.ndarray:
         """Read a list of frames, using fast grayscale paths when `grayscale=True`."""
         frame_inds = list(frame_inds)
@@ -2748,9 +2873,13 @@ class HDF5Video(VideoBackend):
         reads, which ``h5py.File.close()`` does not close on its own. Both are
         lazily reopened on the next read, so this is safe to call between reads.
         """
-        self._open_dataset = None
-        super().close()
+        self._close_reader()
         self._close_url_file()
+
+    def _close_reader(self) -> None:
+        """Close the cached HDF5 reader and its dataset, but not the URL file."""
+        self._open_dataset = None
+        super()._close_reader()
 
     def __getstate__(self) -> dict:
         """Return state for pickling/deepcopy, dropping unpicklable handles.
@@ -2938,6 +3067,7 @@ class HDF5Video(VideoBackend):
             return f[self.dataset].shape[0]
 
     @property
+    @_closes_new_reader
     def img_shape(self) -> tuple[int, int, int]:
         """Shape of a single frame in the video as `(height, width, channels)`."""
         with self._open_h5() as f:
@@ -4320,6 +4450,10 @@ class CropVideoBackend(VideoBackend):
         self.grayscale = gs
         self._cached_shape = None
         return gs
+
+    def _reader_owner(self) -> VideoBackend:
+        """Return the inner backend, whose reader the frames are read with."""
+        return self.inner
 
     def close(self) -> None:
         """Release this wrapper's handle and the inner's, if owned.

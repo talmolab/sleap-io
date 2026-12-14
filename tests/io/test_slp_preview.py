@@ -240,6 +240,51 @@ def test_preview_auto_captures_when_reader_already_open(
     assert loaded.preview_frames[0].data[:2] == b"\xff\xd8"
 
 
+@pytest.mark.parametrize("touch", ["nothing", "shape", "frame", "frame_then_close"])
+def test_preview_auto_captures_without_open_reader(
+    tmp_path, centered_pair_low_quality_path, touch, reader_counter
+):
+    """preview='auto' captures from a new video and leaves no reader open for it."""
+    video = Video.from_filename(centered_pair_low_quality_path)
+    if touch == "shape":
+        assert video.shape == (1100, 384, 384, 1)
+    elif touch != "nothing":
+        assert video[0].shape == (384, 384, 1)
+    if touch == "frame_then_close":
+        video.backend.close()
+    n_open = reader_counter.n_open
+    assert n_open == (1 if touch == "frame" else 0)
+
+    labels = Labels(labeled_frames=[LabeledFrame(video=video, frame_idx=0)])
+    labels.save(tmp_path / "auto.slp")
+    assert (
+        len(sio.load_slp(tmp_path / "auto.slp", open_videos=False).preview_frames) == 1
+    )
+    # A reader that was open is kept, and none is left open otherwise.
+    assert reader_counter.n_open == n_open
+
+
+def test_preview_auto_skips_untouched_loaded_video(
+    tmp_path, centered_pair_low_quality_path, reader_counter
+):
+    """preview='auto' opens no video of loaded labels that was not read from."""
+    video = Video.from_filename(centered_pair_low_quality_path)
+    labels = Labels(labeled_frames=[LabeledFrame(video=video, frame_idx=0)])
+    labels.save(tmp_path / "saved.slp", preview=False)
+    n_opened = reader_counter.n_opened
+
+    loaded = sio.load_slp(tmp_path / "saved.slp")
+    loaded.save(tmp_path / "untouched.slp")
+    assert len(sio.load_slp(tmp_path / "untouched.slp").preview_frames) == 0
+    assert reader_counter.n_opened == n_opened
+
+    # Once its shape has been read, the video counts as in use.
+    assert loaded.videos[0].shape == (1100, 384, 384, 1)
+    loaded.save(tmp_path / "touched.slp")
+    assert len(sio.load_slp(tmp_path / "touched.slp").preview_frames) == 1
+    assert reader_counter.n_open == 0
+
+
 def test_preview_auto_skips_embedded_pkg(tmp_path, centered_pair_low_quality_path):
     """Embedded .pkg.slp saves omit /preview under preview='auto'."""
     video = Video.from_filename(centered_pair_low_quality_path)

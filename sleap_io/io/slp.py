@@ -12520,10 +12520,14 @@ def _is_remote_video(video: Video) -> bool:
 
 
 def _is_video_reader_active(video: Video) -> bool:
-    """Return True if ``video`` already has an active local, non-embedded reader.
+    """Return True if ``video`` is a local, non-embedded video that has been read.
 
     Used by ``preview="auto"`` so saving labels loaded with ``prefer_metadata=True``
-    never opens a fresh decoder just to create a preview thumbnail.
+    never opens a video that was not touched just to create a preview thumbnail.
+
+    A video has been read if its reader is open, or if its shape was read from
+    the file: that closes the reader of a media video again, and an image
+    sequence has none.
     """
     if video.backend is None or _is_embedded_video(video) or _is_remote_video(video):
         return False
@@ -12533,7 +12537,7 @@ def _is_video_reader_active(video: Video) -> bool:
     if getattr(inner, "_open_reader", None) is not None:
         return True
     if (
-        isinstance(inner, ImageVideo)
+        isinstance(inner, (ImageVideo, MediaVideo))
         and getattr(inner, "_cached_shape", None) is not None
     ):
         return True

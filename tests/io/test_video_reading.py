@@ -4665,3 +4665,230 @@ def test_read_batch_into_estimated_num_frames(tmp_path, plugin, grayscale):
         backend.read_batch_into([0, n], out)
     assert (out == 7).all()
     backend.close()
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_metadata_closes_reader(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Reading metadata opens the reader once and does not leave it open."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    assert reader_counter.n_opened == 0
+
+    assert backend.shape == (1100, 384, 384, 1)
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 0
+    assert backend._open_reader is None
+
+    # What was found is kept, so none of these open the video again.
+    assert len(backend) == 1100
+    assert backend.frames == 1100
+    assert backend.num_frames == 1100
+    assert backend.fps == 15.0
+    assert backend.has_frame(5)
+    assert backend.get_frame_size(5) == (384, 384)
+    assert backend.shape == (1100, 384, 384, 1)
+    assert reader_counter.n_opened == 1
+
+    # These read a frame every time, and close the reader they open for it.
+    assert backend.img_shape == (384, 384, 1)
+    assert backend.detect_grayscale() is True
+    assert reader_counter.n_opened == 3
+    assert reader_counter.n_open == 0
+    assert backend._open_reader is None
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+@pytest.mark.parametrize("metadata", ["num_frames", "fps", "img_shape"])
+def test_mediavideo_single_metadata_closes_reader(
+    centered_pair_low_quality_path, plugin, metadata, reader_counter
+):
+    """Each piece of metadata closes the reader it opens when read on its own."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    expected = {"num_frames": 1100, "fps": 15.0, "img_shape": (384, 384, 1)}
+    assert getattr(backend, metadata) == expected[metadata]
+    assert reader_counter.n_open == 0
+    assert backend._open_reader is None
+
+    # Asking again answers the same, also once frames have been read.
+    assert getattr(backend, metadata) == expected[metadata]
+    assert backend[0].shape == (384, 384, 1)
+    assert getattr(backend, metadata) == expected[metadata]
+    assert reader_counter.n_open == 1
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_metadata_closes_reader_without_keep_open(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """With `keep_open=False`, readers opened for metadata are released at once."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin, keep_open=False)
+    assert backend.num_frames == 1100
+    assert backend.fps == 15.0
+    assert backend.shape == (1100, 384, 384, 1)
+    assert backend[0].shape == (384, 384, 1)
+    assert reader_counter.n_opened > 0
+    assert reader_counter.n_open == 0
+    assert backend._open_reader is None
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_frame_reads_keep_reader(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Reading frames opens one reader and keeps it, also across metadata reads."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+
+    # The first read finds the shape too, with the reader it goes on to read with.
+    first = backend[0]
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 1
+    reader = backend._open_reader
+    assert reader is not None
+
+    assert backend.shape == (1100, 384, 384, 1)
+    assert backend.fps == 15.0
+    assert backend.img_shape == (384, 384, 1)
+    assert backend.detect_grayscale() is True
+    assert_equal(backend.get_frame(0), first)
+    assert backend[1:3].shape == (2, 384, 384, 1)
+    assert backend.get_frames([4, 5]).shape == (2, 384, 384, 1)
+    out = np.empty((2, 384, 384, 1), dtype=np.uint8)
+    assert_equal(backend.read_batch_into([0, 1], out)[0], first)
+    assert backend._open_reader is reader
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 1
+
+    backend.close()
+    assert reader_counter.n_open == 0
+
+    # The reader is opened again by the next read.
+    assert_equal(backend[0], first)
+    assert reader_counter.n_opened == 2
+    assert reader_counter.n_open == 1
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda backend: backend[:2],
+        lambda backend: backend.get_frames([0, 1]),
+        lambda backend: backend.read_batch([0, 1]),
+        lambda backend: backend.read_batch_into(
+            [0, 1], np.empty((2, 384, 384, 1), dtype=np.uint8)
+        ),
+    ],
+    ids=["slice", "get_frames", "read_batch", "read_batch_into"],
+)
+def test_mediavideo_first_read_opens_one_reader(
+    centered_pair_low_quality_path, plugin, read, reader_counter
+):
+    """However the first frames are read, the video is opened once and kept open."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    assert read(backend).shape == (2, 384, 384, 1)
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 1
+
+
+def test_mediavideo_metadata_closes_reader_after_failed_read(
+    centered_pair_low_quality_path, reader_counter
+):
+    """A frame read that fails does not stop metadata reads from closing readers."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
+    with pytest.raises(IndexError):
+        backend.get_frame(5000)
+    backend.close()
+    assert reader_counter.n_open == 0
+
+    assert backend.img_shape == (384, 384, 1)
+    assert reader_counter.n_opened == 2
+    assert reader_counter.n_open == 0
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_crop_backend_metadata_closes_reader(
+    centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Metadata of a crop closes the inner reader it opens, but not one in use."""
+    inner = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    crop = CropVideoBackend.wrap(inner, crop=(10, 20, 110, 220))
+    assert crop.shape == (1100, 200, 100, 1)
+    assert len(crop) == 1100
+    assert reader_counter.n_opened == 1
+    assert reader_counter.n_open == 0
+    assert inner._open_reader is None
+
+    # A tile that shares its inner backend closes what it opened, too.
+    shared = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    tile = CropVideoBackend.wrap(shared, crop=(0, 0, 64, 64), owns_inner=False)
+    assert tile.shape == (1100, 64, 64, 1)
+    assert reader_counter.n_open == 0
+
+    # Reading frames keeps the inner reader, as do metadata reads afterwards.
+    other = CropVideoBackend.wrap(shared, crop=(64, 0, 128, 64), owns_inner=False)
+    assert tile[0].shape == (64, 64, 1)
+    assert other.shape == (1100, 64, 64, 1)
+    assert other.detect_grayscale() is True
+    assert reader_counter.n_opened == 3
+    assert reader_counter.n_open == 1
+    assert shared._open_reader is not None
+
+
+def test_hdf5video_metadata_closes_reader(tmp_path):
+    """Reading a test frame for metadata does not leave the HDF5 file open."""
+    path = tmp_path / "frames.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("images", data=np.zeros((3, 8, 8, 1), dtype="uint8"))
+
+    backend = HDF5Video(path.as_posix())
+    assert backend.detect_grayscale() is True
+    assert backend.shape == (3, 8, 8, 1)
+    assert backend._open_reader is None
+    assert backend._open_dataset is None
+
+    # Once frames are read, the file stays open, also across metadata reads.
+    assert backend[0].shape == (8, 8, 1)
+    reader = backend._open_reader
+    assert reader is not None
+    assert backend.detect_grayscale() is True
+    assert backend.img_shape == (8, 8, 1)
+    assert backend._open_reader is reader
+    backend.close()
+    assert backend._open_reader is None
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_video_backend_pickle_while_reading(centered_pair_low_quality_path, plugin):
+    """A backend copied in the middle of a frame read still closes its readers."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    backend._reader_holds = 1
+    restored = pickle.loads(pickle.dumps(backend))
+    assert restored._reader_holds == 0
+    assert restored.shape == (1100, 384, 384, 1)
+    assert restored._open_reader is None
+
+
+def test_pyav_reader_closes_once(centered_pair_low_quality_path):
+    """Closing a PyAV reader again, as imageio does, does not collect garbage again."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="pyav")
+    frame = backend[0]
+    reader = backend._open_reader
+    collections = []
+
+    def count_full_collections(phase: str, info: dict) -> None:
+        if phase == "start" and info["generation"] == 2:
+            collections.append(info)
+
+    gc.callbacks.append(count_full_collections)
+    try:
+        backend.close()
+        reader.close()
+        del reader
+    finally:
+        gc.callbacks.remove(count_full_collections)
+    assert len(collections) == 1
+
+    # A reader opened afterwards reads as before.
+    assert_equal(backend[0], frame)
+    backend.close()

@@ -10274,3 +10274,34 @@ def test_merge_keeps_embedded_videos_apart_without_source_or_backend():
     base = Labels()
     base.merge(Labels(videos=[embedded("video0/video"), embedded("video0/video")]))
     assert len(base.videos) == 1
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_labels_video_metadata_leaves_no_reader_open(
+    tmp_path, centered_pair_low_quality_path, plugin, reader_counter
+):
+    """Going through the videos of a labels file leaves no video reader open."""
+    n_videos = 4
+    videos = [
+        Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+        for _ in range(n_videos)
+    ]
+    save_slp(Labels(videos=videos), tmp_path / "labels.slp")
+    assert reader_counter.n_open == 0
+
+    # The plugin is not saved with the labels.
+    try:
+        sleap_io.set_default_video_plugin(plugin)
+        labels = load_slp(tmp_path / "labels.slp")
+    finally:
+        sleap_io.set_default_video_plugin(None)
+    n_opened = reader_counter.n_opened
+    assert len(labels.videos) == n_videos
+    for video in labels.videos:
+        assert video.backend.plugin == plugin
+        assert len(video) == 1100
+        assert video.shape == (1100, 384, 384, 1)
+        assert video.fps == 15.0
+        assert "shape=(1100, 384, 384, 1)" in repr(video)
+    assert reader_counter.n_opened == n_opened + n_videos
+    assert reader_counter.n_open == 0
