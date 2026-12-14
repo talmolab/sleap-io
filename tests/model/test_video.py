@@ -1948,3 +1948,27 @@ def test_video_frame_reads_keep_reader(
     assert reader_counter.n_open == 0
     np.testing.assert_array_equal(video[0], frame)
     assert reader_counter.n_open == 1
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_video_decoder_threads(centered_pair_low_quality_path, plugin):
+    """`decoder_threads` reaches the backend of a video and is pickled with it."""
+    default = Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+    video = sio.load_video(
+        centered_pair_low_quality_path, plugin=plugin, decoder_threads=2
+    )
+    assert default.backend.decoder_threads is None
+    assert video.backend.decoder_threads == 2
+    np.testing.assert_array_equal(video[0], default[0])
+    assert pickle.loads(pickle.dumps(video)).backend.decoder_threads == 2
+
+    # It belongs to the backend: a reopened video goes back to the default.
+    video.close()
+    video.open()
+    assert video.backend.decoder_threads is None
+    try:
+        sio.set_default_decoder_threads(1)
+        np.testing.assert_array_equal(video[0], default[0])
+        assert pickle.loads(pickle.dumps(video)).backend.decoder_threads == 1
+    finally:
+        sio.set_default_decoder_threads(None)

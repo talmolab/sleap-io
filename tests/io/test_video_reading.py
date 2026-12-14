@@ -35,7 +35,9 @@ from sleap_io.io.video_reading import (
     _FrameTimestamps,
     _has_tiff_orientation,
     _probe_video_codec,
+    get_default_decoder_threads,
     get_default_frame_timestamps,
+    set_default_decoder_threads,
     set_default_frame_timestamps,
 )
 from sleap_io.transform.frame import crop_frame
@@ -4892,3 +4894,148 @@ def test_pyav_reader_closes_once(centered_pair_low_quality_path):
     # A reader opened afterwards reads as before.
     assert_equal(backend[0], frame)
     backend.close()
+
+
+@pytest.fixture
+def reset_default_decoder_threads():
+    """Clear the default number of decoder threads after a test that sets it."""
+    yield
+    set_default_decoder_threads(None)
+
+
+def _decoder_threads_in_use(backend: MediaVideo) -> int:
+    """Return the number of threads the open reader of `backend` decodes with."""
+    reader = backend._open_reader
+    if backend.plugin == "opencv":
+        return int(reader.get(cv2.CAP_PROP_N_THREADS))
+    return reader._video_stream.codec_context.thread_count
+
+
+def test_default_decoder_threads(reset_default_decoder_threads):
+    """The default number of decoder threads can be set, read and cleared."""
+    for name in ("get_default_decoder_threads", "set_default_decoder_threads"):
+        assert name in sio.__all__
+    assert sio.get_default_decoder_threads() is None
+    for n in (0, 1, 4, np.int64(2)):
+        sio.set_default_decoder_threads(n)
+        assert get_default_decoder_threads() == n
+        assert type(get_default_decoder_threads()) is int
+    set_default_decoder_threads(None)
+    assert get_default_decoder_threads() is None
+
+
+@pytest.mark.parametrize("n", [-1, 1.5, "2", True])
+def test_decoder_threads_invalid(
+    centered_pair_low_quality_path, n, reset_default_decoder_threads
+):
+    """A thread count that is not a whole number of 0 or more is refused."""
+    with pytest.raises(ValueError, match="decoder_threads"):
+        set_default_decoder_threads(n)
+    assert get_default_decoder_threads() is None
+    with pytest.raises(ValueError, match="decoder_threads"):
+        MediaVideo(centered_pair_low_quality_path, plugin="opencv", decoder_threads=n)
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
+    with pytest.raises(ValueError, match="decoder_threads"):
+        backend.decoder_threads = n
+    assert backend.decoder_threads is None
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_decoder_threads(centered_pair_low_quality_path, plugin):
+    """`decoder_threads` sets the threads of the reader and not the frames read."""
+    default = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    frames = default[[0, 1, 500]]
+    assert default.decoder_threads is None
+
+    # 0 asks for the decoder's own choice, which is also what the default gives.
+    auto = MediaVideo(centered_pair_low_quality_path, plugin=plugin, decoder_threads=0)
+    assert_equal(auto[[0, 1, 500]], frames)
+    assert _decoder_threads_in_use(auto) == _decoder_threads_in_use(default)
+
+    for n in (1, 2):
+        backend = VideoBackend.from_filename(
+            centered_pair_low_quality_path, plugin=plugin, decoder_threads=n
+        )
+        assert backend.decoder_threads == n
+        assert_equal(backend[[0, 1, 500]], frames)
+        assert _decoder_threads_in_use(backend) == n
+        # Also for the readers opened for single reads when not kept open.
+        backend.close()
+        backend.keep_open = False
+        assert_equal(backend[[0, 1, 500]], frames)
+        assert backend.shape == (1100, 384, 384, 1)
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_mediavideo_default_decoder_threads(
+    centered_pair_low_quality_path, plugin, reset_default_decoder_threads
+):
+    """The default applies when a reader is opened, unless the video has its own."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    chosen = MediaVideo(centered_pair_low_quality_path, plugin=plugin)
+    chosen.decoder_threads = 2
+    set_default_decoder_threads(1)
+    frame = backend[0]
+    assert backend.decoder_threads is None
+    assert _decoder_threads_in_use(backend) == 1
+    assert_equal(chosen[0], frame)
+    assert _decoder_threads_in_use(chosen) == 2
+
+    # An open reader keeps its threads until it is closed and opened again.
+    set_default_decoder_threads(2)
+    assert_equal(backend[1], chosen[1])
+    assert _decoder_threads_in_use(backend) == 1
+    backend.close()
+    assert_equal(backend[0], frame)
+    assert _decoder_threads_in_use(backend) == 2
+
+
+def test_mediavideo_decoder_threads_unreadable_video(tmp_path):
+    """A video OpenCV cannot open with a thread count is opened without one."""
+    path = tmp_path / "not_a_video.mp4"
+    path.write_bytes(b"not a video")
+    n_frames = []
+    for n in (None, 1):
+        backend = MediaVideo(path.as_posix(), plugin="opencv", decoder_threads=n)
+        n_frames.append(backend.num_frames)
+        with pytest.raises(IndexError):
+            backend._read_frame(0)
+        assert not backend._open_reader.isOpened()
+    assert n_frames[0] == n_frames[1]
+
+
+def test_mediavideo_decoder_threads_ffmpeg(
+    centered_pair_low_quality_path, reset_default_decoder_threads
+):
+    """The FFMPEG plugin reads as usual whatever the number of decoder threads."""
+    frame = MediaVideo(centered_pair_low_quality_path, plugin="FFMPEG")[0]
+    set_default_decoder_threads(1)
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="FFMPEG")
+    assert_equal(backend[0], frame)
+    backend.close()
+
+
+def test_mediavideo_decoder_threads_pickle(
+    centered_pair_low_quality_path, reset_default_decoder_threads
+):
+    """A pickled backend takes the default number of decoder threads with it."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="opencv")
+    assert pickle.loads(pickle.dumps(backend)).decoder_threads is None
+
+    set_default_decoder_threads(2)
+    restored = pickle.loads(pickle.dumps(backend))
+    assert backend.decoder_threads is None
+    assert restored.decoder_threads == 2
+
+    backend.decoder_threads = 1
+    assert copy.deepcopy(backend).decoder_threads == 1
+
+    # A backend pickled before there was `decoder_threads` gets the default.
+    state = backend.__getstate__()
+    for name in ("decoder_threads", "_num_frames", "_reader_holds"):
+        del state[name]
+    old = MediaVideo.__new__(MediaVideo)
+    old.__setstate__(state)
+    assert old.decoder_threads is None
+    assert old.shape == (1100, 384, 384, 1)
+    assert old._open_reader is None

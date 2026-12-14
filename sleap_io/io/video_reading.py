@@ -650,6 +650,77 @@ def _resolve_frame_timestamps(mode: str | None) -> str:
     return _default_frame_timestamps or "auto"
 
 
+# Global default for the number of threads each open media video decodes with
+_default_decoder_threads: int | None = None
+
+
+def _check_decoder_threads(n: int | None) -> int | None:
+    """Return `n` as a thread count (an int of 0 or more), or None.
+
+    Raises:
+        ValueError: If `n` is neither None nor a whole number of 0 or more.
+    """
+    if n is None:
+        return None
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 0:
+        raise ValueError(
+            f"decoder_threads must be None or a whole number of 0 or more, got {n!r}."
+        )
+    return int(n)
+
+
+def set_default_decoder_threads(n: int | None) -> None:
+    """Set how many threads each open media video is decoded with by default.
+
+    OpenCV and PyAV start a pool of decoder threads for every video they have open,
+    one thread per CPU core (up to 16) unless told otherwise. Each pool takes memory
+    for as long as the video stays open, so with many videos open at once a smaller
+    number saves memory, at the cost of slower decoding of each video.
+
+    This applies to this process only, to the "opencv" and "pyav" plugins (the
+    "FFMPEG" plugin decodes in a separate process and ignores it), and to videos
+    for which no `decoder_threads` was chosen: one passed to `load_video`,
+    `Video.from_filename` or a backend wins for as long as that backend is used
+    (until the video is closed and opened again). A reader that is already open
+    keeps its threads until it is closed (see `Labels.close_videos`). A pickled
+    video takes the current default with it, so it decodes with the same number of
+    threads in worker processes.
+
+    Args:
+        n: Number of decoder threads per open video. 0 lets the decoder choose (one
+            per CPU core, up to 16). If None, clears the preference, which leaves
+            each library to its own default: the same as before this was set.
+
+    Raises:
+        ValueError: If `n` is neither None nor a whole number of 0 or more.
+
+    Examples:
+        >>> import sleap_io as sio
+        >>> sio.set_default_decoder_threads(2)
+        >>> sio.set_default_decoder_threads(None)  # Clear preference
+    """
+    global _default_decoder_threads
+    _default_decoder_threads = _check_decoder_threads(n)
+
+
+def get_default_decoder_threads() -> int | None:
+    """Get the current default number of decoder threads per open media video.
+
+    Returns:
+        The current default, or None if not set, in which case OpenCV and PyAV
+        choose the number themselves.
+
+    Examples:
+        >>> import sleap_io as sio
+        >>> sio.get_default_decoder_threads()
+        None
+        >>> sio.set_default_decoder_threads(2)
+        >>> sio.get_default_decoder_threads()
+        2
+    """
+    return _default_decoder_threads
+
+
 # Global default image plugin for encoding/decoding embedded images
 _default_image_plugin: str | None = None
 
@@ -1828,6 +1899,15 @@ class MediaVideo(VideoBackend):
             on an SSD), which also makes their frame counts exact. `"off"` never
             reads them: frames are found from the frame rate. If `None`, uses the
             default set with `set_default_frame_timestamps`, else `"auto"`.
+        decoder_threads: Number of threads the video is decoded with by the
+            "opencv" and "pyav" plugins (the "FFMPEG" plugin ignores it). 0 lets the
+            decoder choose: one per CPU core, up to 16. If `None` (the default),
+            uses the default set with `set_default_decoder_threads` at the time the
+            reader is opened, else leaves it to the library, which also chooses by
+            itself. Fewer threads take less memory per open video and decode more
+            slowly. A change takes effect when the reader is next opened. This
+            belongs to the backend: a `Video` that is closed and opened again
+            gets a new backend, which uses the default.
     """
 
     plugin: str = attrs.field()
@@ -1836,6 +1916,9 @@ class MediaVideo(VideoBackend):
         validator=attrs.validators.optional(
             attrs.validators.in_(FRAME_TIMESTAMP_MODES)
         ),
+    )
+    decoder_threads: int | None = attrs.field(
+        default=None, converter=_check_decoder_threads
     )
     # Whether `frame_timestamps` was chosen for this video (not the default), so that
     # `Video` keeps it when it opens the video again.
@@ -1875,12 +1958,20 @@ class MediaVideo(VideoBackend):
         self._frame_timestamps_chosen = self.frame_timestamps is not None
         self.frame_timestamps = _resolve_frame_timestamps(self.frame_timestamps)
 
-    def __setstate__(self, state: dict) -> None:
-        """Restore state from pickling/deepcopy, also of an earlier version.
+    def __getstate__(self) -> dict:
+        """Return state for pickling/deepcopy, with the decoder threads settled.
 
-        Defining this also makes attrs leave `VideoBackend.__getstate__` in place,
-        which drops the open reader.
+        The process-wide default of `decoder_threads` may differ where the video is
+        unpickled (a worker process starts without it), so the one in use here goes
+        with the video.
         """
+        state = super(MediaVideo, self).__getstate__()
+        if state["decoder_threads"] is None:
+            state["decoder_threads"] = _default_decoder_threads
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        """Restore state from pickling/deepcopy, also of an earlier version."""
         super(MediaVideo, self).__setstate__(state)
         if "_frame_timestamps_chosen" not in state:
             self._frame_timestamps_chosen = self.frame_timestamps not in (None, "auto")
@@ -1903,12 +1994,37 @@ class MediaVideo(VideoBackend):
             self._frame_ts_checked = True
         return self._frame_ts
 
+    def _decoder_threads(self) -> int | None:
+        """Number of threads to decode with, or None to leave it to the library."""
+        if self.decoder_threads is not None:
+            return self.decoder_threads
+        return _default_decoder_threads
+
     def _imopen(self):
         """Open the video with imageio, passing the pyav plugin the timestamps."""
         reader = iio.imopen(self.filename, "r", plugin=self._imageio_plugin)
         if self.plugin == "pyav":
             reader._timestamps_cache = self._timestamps()
+            n_threads = self._decoder_threads()
+            if n_threads is not None:
+                # Only possible before the first frame is decoded.
+                reader._video_stream.codec_context.thread_count = n_threads
         return reader
+
+    def _open_capture(self) -> cv2.VideoCapture:
+        """Open the video with OpenCV, with the chosen number of decoder threads."""
+        n_threads = self._decoder_threads()
+        if n_threads is None:
+            return cv2.VideoCapture(self.filename)
+        # The thread count can only be given when the capture is opened.
+        capture = cv2.VideoCapture(
+            self.filename, cv2.CAP_ANY, [cv2.CAP_PROP_N_THREADS, n_threads]
+        )
+        if capture.isOpened():
+            return capture
+        # Only OpenCV's FFmpeg backend takes a thread count: let it try the others.
+        capture.release()
+        return cv2.VideoCapture(self.filename)
 
     @plugin.default
     def _default_plugin(self) -> str:
@@ -1985,13 +2101,13 @@ class MediaVideo(VideoBackend):
         if self.keep_open:
             if self._open_reader is None:
                 if self.plugin == "opencv":
-                    self._open_reader = cv2.VideoCapture(self.filename)
+                    self._open_reader = self._open_capture()
                 elif self.plugin == "pyav" or self.plugin == "FFMPEG":
                     self._open_reader = self._imopen()
             return self._open_reader
         else:
             if self.plugin == "opencv":
-                return cv2.VideoCapture(self.filename)
+                return self._open_capture()
             elif self.plugin == "pyav" or self.plugin == "FFMPEG":
                 return self._imopen()
 
@@ -2186,7 +2302,7 @@ class MediaVideo(VideoBackend):
         success, img = reader.read()
         if not success:
             reader.release()
-            reader = cv2.VideoCapture(self.filename)
+            reader = self._open_capture()
             if self.keep_open:
                 self._open_reader = reader
             reader.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
@@ -2261,7 +2377,7 @@ class MediaVideo(VideoBackend):
                 # OpenCV cannot read again after some seeks (a one-frame video):
                 # continue with a new capture.
                 reader.release()
-                reader = cv2.VideoCapture(self.filename)
+                reader = self._open_capture()
                 if self.keep_open:
                     self._open_reader = reader
             if seek_ms == 0.0:
@@ -2271,7 +2387,7 @@ class MediaVideo(VideoBackend):
         # Last resort: read every frame from the start, which needs no times. If they
         # are not the times OpenCV reports, read like this from now on.
         reader.release()
-        reader = cv2.VideoCapture(self.filename)
+        reader = self._open_capture()
         if self.keep_open:
             self._open_reader = reader
         reader, img = self._opencv_read_in_order(reader, frame_idx)
@@ -2296,7 +2412,7 @@ class MediaVideo(VideoBackend):
         position = int(reader.get(cv2.CAP_PROP_POS_FRAMES))
         if position > frame_idx:
             reader.release()
-            reader = cv2.VideoCapture(self.filename)
+            reader = self._open_capture()
             if self.keep_open:
                 self._open_reader = reader
             position = 0
@@ -2309,9 +2425,9 @@ class MediaVideo(VideoBackend):
         """Return `(reader, should_release)` for an OpenCV read."""
         if self.keep_open:
             if self._open_reader is None:
-                self._open_reader = cv2.VideoCapture(self.filename)
+                self._open_reader = self._open_capture()
             return self._open_reader, False
-        return cv2.VideoCapture(self.filename), True
+        return self._open_capture(), True
 
     def _read_frame_opencv_gray(self, frame_idx: int) -> np.ndarray:
         """Read a single C-contiguous `(H, W, 1)` frame directly via OpenCV."""
