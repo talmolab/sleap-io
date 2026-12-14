@@ -221,6 +221,14 @@ A media video keeps its reader (an OpenCV capture or a PyAV container) open betw
 
 Asking about a video does not leave a reader open. `len(video)`, `video.shape`, `video.fps` and `repr(video)` open the reader the first time if they have to, keep the answer, and close it again, unless frames were already being read from it. Only reading frames keeps a reader open.
 
+To close the readers of every video of a project, after going through its videos for example:
+
+```python
+labels.close_videos()
+```
+
+The videos stay usable: the next frame read opens the reader again. `video.close()` goes further and drops the backend of one video.
+
 When many videos are open at once, fewer decoder threads per video save memory, at the cost of slower decoding of each:
 
 ```python
