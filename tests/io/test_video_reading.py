@@ -4919,21 +4919,30 @@ def test_pyav_reader_closes_once(centered_pair_low_quality_path):
 
 
 def test_mediavideo_url_metadata_keeps_reader(
-    httpserver, centered_pair_low_quality_path, reader_counter
+    centered_pair_low_quality_path, reader_counter
 ):
     """A video at a URL keeps the reader of a metadata read: it is slow to reopen."""
-    url = _serve_video(httpserver, centered_pair_low_quality_path, "/video.mp4")
-    backend = VideoBackend.from_filename(url)
-    assert backend.shape == (1100, 384, 384, 1)
-    assert backend.fps == 15.0
-    reader = backend._open_reader
-    assert reader is not None
+    # The kept reader leaves its connection open with the video half read, and the
+    # frame rate is read over a second connection. A server with one thread (the
+    # `httpserver` fixture) can still be sending the first response then, and never
+    # gets to the second request: the read hangs for good.
+    with HTTPServer(
+        host=HTTPServer.DEFAULT_LISTEN_HOST, port=0, threaded=True
+    ) as server:
+        url = _serve_video(server, centered_pair_low_quality_path, "/video.mp4")
+        backend = VideoBackend.from_filename(url)
+        try:
+            assert backend.shape == (1100, 384, 384, 1)
+            reader = backend._open_reader
+            assert reader is not None
+            assert backend.fps == 15.0
 
-    assert backend[0].shape == (384, 384, 1)
-    assert backend._open_reader is reader
-    assert reader_counter.n_opened == 1
-    backend.close()
-    assert reader_counter.n_open == 0
+            assert backend[0].shape == (384, 384, 1)
+            assert backend._open_reader is reader
+            assert reader_counter.n_opened == 1
+        finally:
+            backend.close()
+        assert reader_counter.n_open == 0
 
 
 class _GatedMediaVideo(MediaVideo):
