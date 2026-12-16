@@ -186,7 +186,7 @@ from sleap_io.model.preview import (
 from sleap_io.model.record_metadata import (
     PointMetadata,
     metadata_column_kinds,
-    normalize_metadata_value,
+    point_metadata_column,
     point_metadata_column_kinds,
 )
 from sleap_io.model.roi import ROI, PredictedROI, UserROI
@@ -6204,34 +6204,16 @@ def _point_metadata_columns(
     }
     offset = 0
     for inst in instances:
-        n_pts = len(inst.points)
-        end = offset + n_pts
-        if n_pts:
-            for key, arr in inst.point_metadata.items():
-                if key not in columns:
-                    continue
-                values, present = columns[key]
-                kind_char = arr.dtype.kind
-                if kind_char == "f":
-                    values[offset:end] = arr
-                    present[offset:end] = ~np.isnan(arr)
-                elif kind_char in ("b", "i", "u"):
-                    values[offset:end] = arr
-                    present[offset:end] = True
-                else:
-                    lst = arr.tolist()
-                    if kinds[key] == "str" and None not in lst:
-                        values[offset:end] = [str(v) for v in lst]
-                        present[offset:end] = True
-                    else:
-                        for i, raw_val in enumerate(lst):
-                            val = normalize_metadata_value(raw_val)
-                            if val is None or (
-                                isinstance(val, float) and np.isnan(val)
-                            ):
-                                continue
-                            values[offset + i] = val
-                            present[offset + i] = True
+        end = offset + len(inst.points)
+        for key, arr in inst.point_metadata.items():
+            if key not in columns:
+                continue
+            # Only write the points that have a value: an instance can hold an all-NaN
+            # array under a key that is an int, bool or str column in this table.
+            arr, has_value = point_metadata_column(arr)
+            values, present = columns[key]
+            values[offset:end][has_value] = arr[has_value]
+            present[offset:end] = has_value
         offset = end
     return {
         key: (values, None if present.all() else present)
@@ -14267,12 +14249,11 @@ def write_labels(
             were loaded from a format 3.0 file or hold content only format 3.0 can
             store (points marked as not labeled, occluded estimates, metadata on
             points, instances, frames or bounding boxes, unknown columns kept from a
-            newer file); see `resolve_slp_version`. `"v2"` always writes the 2.x layout
-            (compound
-            `/points`, `/pred_points`, `/instances` and `/frames` datasets,
-            `/negative_frames`, compound ROI, mask, label image, link and session
-            tables with their separate string datasets, and the 2.x `format_id`):
-            unlabeled points follow `unlabeled_as`, occluded estimates are
+            newer file); see `resolve_slp_version`. `"v2"` always writes the 2.x
+            layout (compound `/points`, `/pred_points`, `/instances` and `/frames`
+            datasets, `/negative_frames`, compound ROI, mask, label image, link and
+            session tables with their separate string datasets, and the 2.x
+            `format_id`): unlabeled points follow `unlabeled_as`, occluded estimates are
             written with a warning that loading the file clears them by default,
             and metadata and unknown columns are dropped with a warning. `"v3"`
             always writes SLP format 3.0, where every table is a group of columns.

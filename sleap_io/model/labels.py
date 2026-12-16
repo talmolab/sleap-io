@@ -2421,6 +2421,9 @@ class Labels:
         Raises:
             TypeError: If a key mixes kinds across a table's records, other than
                 `int` with `float`, or mixes floats with integers beyond 2^53.
+            ValueError: If an instance's `point_metadata` doesn't have one value per
+                point, after its `points` were replaced with another length.
+            OverflowError: If an integer in `point_metadata` exceeds signed `int64`.
 
         Notes:
             On lazy-loaded labels this materializes every frame.

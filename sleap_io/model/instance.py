@@ -9,6 +9,7 @@ estimated, such as confidence scores.
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from enum import IntEnum
@@ -1118,7 +1119,7 @@ class Instance:
             verified: Optional boolean `verified` flags of shape `(n_nodes,)` (or a
                 scalar). If `None` (the default), no point is verified.
             point_metadata: Optional mapping of per-point metadata keys to 1-D
-                arrays or sequences of length `n_nodes`.
+                arrays or sequences of length `n_nodes`. The arrays are copied.
 
         Returns:
             An `Instance` object with the specified points.
@@ -1135,7 +1136,8 @@ class Instance:
             identity_embedding=identity_embedding,
             category_embedding=category_embedding,
             from_predicted=from_predicted,
-            point_metadata=point_metadata,
+            # Don't share another instance's `PointMetadata` (its copies are deep).
+            point_metadata=copy.copy(point_metadata),
         )
         if _has_flags(visible, labeled, verified):
             if np.may_share_memory(inst.points, points_data):
@@ -2176,7 +2178,7 @@ class PredictedInstance(Instance):
                 output for (for example, a partial-skeleton model).
             verified: Optional `verified` flags.
             point_metadata: Optional mapping of per-point metadata keys to 1-D
-                arrays or sequences of length `n_nodes`.
+                arrays or sequences of length `n_nodes`. The arrays are copied.
 
         Returns:
             A `PredictedInstance` with the specified points.
@@ -2203,7 +2205,8 @@ class PredictedInstance(Instance):
             identity_embedding=identity_embedding,
             category_embedding=category_embedding,
             from_predicted=from_predicted,
-            point_metadata=point_metadata,
+            # Don't share another instance's `PointMetadata` (its copies are deep).
+            point_metadata=copy.copy(point_metadata),
         )
 
     def numpy(

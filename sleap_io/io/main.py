@@ -298,8 +298,7 @@ def save_slp(
             3.0 with `clean_legacy_points=False`, whose hidden coordinates are
             stale positions), metadata on points, instances, frames or bounding
             boxes, or unknown columns kept from a newer file. It then writes format
-            3.0 and,
-            unless the labels were loaded from a format 3.0 file, warns once
+            3.0 and, unless the labels were loaded from a format 3.0 file, warns once
             (`SlpLayoutWarning`) naming that content. `"v2"` always writes the 2.x
             layout: unlabeled points follow `unlabeled_as`, occluded estimates are
             written with a warning that loading the file clears them by default,

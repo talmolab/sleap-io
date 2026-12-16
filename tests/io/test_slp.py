@@ -16527,3 +16527,57 @@ def test_point_metadata_inplace_numpy_nan_in_object_array(tmp_path):
 
     loaded = load_slp(str(path))
     assert_equal(loaded[0].instances[0].point_metadata["k"], [1.0, np.nan])
+
+
+@pytest.mark.parametrize(
+    "values, placeholder",
+    [(["x", "y"], ""), ([1, 2], 0), ([True, True], False)],
+)
+def test_point_metadata_all_nan_column_beside_other_kinds(
+    tmp_path, values, placeholder
+):
+    """All-NaN columns count as missing under a key of any kind in other instances."""
+    skel = Skeleton(["A", "B"])
+    xy = np.array([[1.0, 2.0], [3.0, 4.0]])
+    nan = Instance.from_numpy(xy, skel, point_metadata={"k": np.full(2, np.nan)})
+    mutated = Instance.from_numpy(xy, skel, point_metadata={"k": [None, None]})
+    mutated.point_metadata["k"][:] = np.nan
+    full = Instance.from_numpy(xy, skel, point_metadata={"k": values})
+    video = Video("v.mp4", open_backend=False)
+    labels = Labels([LabeledFrame(video, 0, instances=[nan, mutated, full])])
+
+    path = tmp_path / "all_nan.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # No invalid NaN casts.
+        save_slp(labels, str(path), slp_version="v3")
+    with h5py.File(path, "r") as f:
+        col = f["points/metadata/k"]
+        is_str = h5py.check_string_dtype(col["values"].dtype) is not None
+        stored = col["values"].asstr()[()] if is_str else col["values"][()]
+        assert stored.tolist() == [placeholder] * 4 + values
+        assert col["present"][()].tolist() == [False] * 4 + [True] * 2
+
+    loaded = load_slp(str(path))[0].instances
+    assert loaded[0].point_metadata == {} and loaded[1].point_metadata == {}
+    assert loaded[2].point_metadata["k"].tolist() == values
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_point_metadata_reads_columns_from_other_writers(tmp_path, lazy):
+    """Unsigned integers and NaN without a `present` column are read."""
+    path = tmp_path / "other.slp"
+    save_slp(_labels_with_point_metadata(), str(path), slp_version="v3")
+    with h5py.File(path, "r+") as f:
+        md = f["points/metadata"]
+        md.create_dataset("u8/values", data=np.arange(6, dtype="u1"))
+        md.create_dataset("u64/values", data=np.array([0, 1, 2**63, 3, 4, 5], "u8"))
+        md.create_dataset("nan/values", data=[0.5, 1.5, 2.5] + [np.nan] * 3)
+
+    loaded = load_slp(str(path), lazy=lazy)
+    first, second = loaded[0].instances[0], loaded[1].instances[0]
+    assert first.point_metadata["u8"].dtype == np.int64
+    assert first.point_metadata["u8"].tolist() == [0, 1, 2]
+    assert first.point_metadata["u64"].tolist() == [0, 1, 2**63]
+    assert second.point_metadata["u64"].dtype == np.int64
+    assert first.point_metadata["nan"].tolist() == [0.5, 1.5, 2.5]
+    assert "nan" not in second.point_metadata

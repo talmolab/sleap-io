@@ -587,6 +587,33 @@ def to_point_metadata(
     return PointMetadata(value, n_points=n_points)
 
 
+def point_metadata_column(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return a point metadata array in canonical form, and which points have a value.
+
+    Args:
+        values: A column of a `PointMetadata`. Object arrays may have been changed in
+            place since they were validated, so they are normalized again.
+
+    Returns:
+        A tuple of `(values, present)`: the column (see
+        `normalize_point_metadata_values`) and a `bool` array that is `False` where
+        the value is missing (`None` or `NaN`).
+
+    Raises:
+        TypeError: If an object array holds unsupported or mixed values.
+        OverflowError: If an object array holds an integer beyond signed `int64`.
+    """
+    if values.dtype == object:
+        values = normalize_point_metadata_values(values)
+    if values.dtype == object:
+        present = np.array([v is not None for v in values.tolist()], dtype=bool)
+    elif values.dtype.kind == "f":
+        present = ~np.isnan(values)
+    else:
+        present = np.ones(len(values), dtype=bool)
+    return values, present
+
+
 def point_metadata_column_kinds(instances: Iterable[Any], table: str) -> dict[str, str]:
     """Check that every per-point metadata key has one kind across a point table.
 
@@ -612,91 +639,32 @@ def point_metadata_column_kinds(instances: Iterable[Any], table: str) -> dict[st
     for inst in instances:
         n_pts = len(inst.points)
         for key, arr in inst.point_metadata.items():
-            if not isinstance(arr, np.ndarray) or arr.ndim != 1 or len(arr) != n_pts:
+            if len(arr) != n_pts:
                 raise ValueError(
-                    f"Point metadata key {key!r} has shape "
-                    f"{getattr(arr, 'shape', None)}, expected ({n_pts},)."
+                    f"Point metadata key {key!r} has length {len(arr)}, expected "
+                    f"{n_pts} to match the instance's points."
                 )
-            if n_pts == 0:
+            try:
+                arr, present = point_metadata_column(arr)
+            except (TypeError, OverflowError) as e:
+                raise type(e)(f"Metadata key {key!r} in {table}: {e}") from e
+            if not present.any():
                 continue
-            arr_kind: str | None = None
-            arr_has_big_int = False
-            kind_char = arr.dtype.kind
-            if kind_char == "b":
-                arr_kind = "bool"
-            elif kind_char == "i":
-                arr_kind = "int"
-                arr_has_big_int = bool(
-                    np.any((arr > _MAX_EXACT_FLOAT_INT) | (arr < -_MAX_EXACT_FLOAT_INT))
-                )
-            elif kind_char == "u":
-                if arr.dtype == np.uint64 and int(arr.max()) > _INT64_MAX:
-                    raise OverflowError(
-                        f"Metadata key {key!r} in {table} has integers beyond int64."
-                    )
-                arr_kind = "int"
-                arr_has_big_int = bool(np.any(arr > _MAX_EXACT_FLOAT_INT))
-            elif kind_char == "f":
-                if np.isnan(arr).all():
-                    continue
-                arr_kind = "float"
-            elif kind_char == "U":
-                arr_kind = "str"
-            elif kind_char == "O":
-                has_present = False
-                for raw_val in arr.tolist():
-                    val = normalize_metadata_value(raw_val)
-                    if val is None:
-                        continue
-                    vkind = metadata_kind(val)
-                    if vkind == "int":
-                        if not (_INT64_MIN <= val <= _INT64_MAX):
-                            raise OverflowError(
-                                f"Metadata key {key!r} in {table} has integer {val} "
-                                "beyond signed int64."
-                            )
-                        if abs(val) > _MAX_EXACT_FLOAT_INT:
-                            arr_has_big_int = True
-                        has_present = True
-                    elif vkind == "float":
-                        if not np.isnan(val):
-                            has_present = True
-                    else:
-                        has_present = True
-                    if arr_kind is None or arr_kind == vkind:
-                        arr_kind = vkind
-                    elif {arr_kind, vkind} == {"int", "float"}:
-                        arr_kind = "float"
-                    else:
-                        raise TypeError(
-                            f"Metadata key {key!r} mixes {arr_kind} and {vkind} "
-                            f"values across {table}. Every record must use one kind "
-                            "per key."
-                        )
-                    if arr_kind == "float" and arr_has_big_int:
-                        raise TypeError(
-                            f"Metadata key {key!r} mixes floats with integers beyond "
-                            f"2^53 across {table}; they can't be widened to float "
-                            "exactly."
-                        )
-                if not has_present or arr_kind is None:
-                    continue
-            else:
-                raise TypeError(
-                    f"Metadata key {key!r} in {table} has unsupported dtype "
-                    f"{arr.dtype}."
-                )
-
-            if arr_has_big_int:
-                big_ints.add(key)
+            kind = metadata_kind(arr[present][:1].tolist()[0])
+            if kind == "int":
+                ints = arr[present].astype(np.int64)
+                if np.any(
+                    (ints > _MAX_EXACT_FLOAT_INT) | (ints < -_MAX_EXACT_FLOAT_INT)
+                ):
+                    big_ints.add(key)
             current = kinds.get(key)
-            if current is None or current == arr_kind:
-                kinds[key] = arr_kind
-            elif {current, arr_kind} == {"int", "float"}:
+            if current is None or current == kind:
+                kinds[key] = kind
+            elif {current, kind} == {"int", "float"}:
                 kinds[key] = "float"
             else:
                 raise TypeError(
-                    f"Metadata key {key!r} mixes {current} and {arr_kind} values "
+                    f"Metadata key {key!r} mixes {current} and {kind} values "
                     f"across {table}. Every record must use one kind per key."
                 )
             if kinds[key] == "float" and key in big_ints:

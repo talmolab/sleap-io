@@ -1275,7 +1275,7 @@ def _synthesize_slp_info_from_labels(labels: Labels) -> SlpFileInfo:
                 "instances": dict(md.get("instances", {})),
                 "bboxes": dict(md.get("bboxes", {})),
             }
-        except TypeError:
+        except (TypeError, ValueError, OverflowError):
             record_metadata = {
                 "points": {},
                 "pred_points": {},
@@ -1292,7 +1292,7 @@ def _synthesize_slp_info_from_labels(labels: Labels) -> SlpFileInfo:
 
     try:
         v3_reasons = slp._v3_content(labels)
-    except TypeError:
+    except (TypeError, ValueError, OverflowError):
         v3_reasons = _build_v3_reasons(states, record_metadata, unknown_columns)
 
     resave_layout = _resolve_resave_layout(source_fid, v3_reasons)

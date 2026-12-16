@@ -24,6 +24,7 @@ from sleap_io.model.instance import (
     compute_point_states,
 )
 from sleap_io.model.mask import PredictedSegmentationMask, UserSegmentationMask
+from sleap_io.model.record_metadata import PointMetadata
 from sleap_io.model.roi import PredictedROI, UserROI
 
 
@@ -2347,3 +2348,19 @@ def test_instance_point_metadata_lifecycle(cls):
     assert empty_inst.point_metadata.n_points == 3
     empty_inst.point_metadata["v"] = [1, 2, 3]
     assert empty_inst.point_metadata["v"].tolist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize("cls", [Instance, PredictedInstance])
+def test_from_numpy_copies_point_metadata(cls):
+    """An instance made from another's `point_metadata` doesn't share it."""
+    skel = Skeleton(["A", "B"])
+    xy = np.array([[1.0, 2.0], [3.0, 4.0]])
+    source = PredictedInstance.from_numpy(
+        xy, skeleton=skel, point_metadata={"k": [1, 2]}
+    )
+    inst = cls.from_numpy(xy, skeleton=skel, point_metadata=source.point_metadata)
+    inst.swap_points([("A", "B")])
+    inst.point_metadata["new"] = [True, False]
+    inst.point_metadata["k"][0] = 10
+    assert inst.point_metadata["k"].tolist() == [10, 1]
+    assert source.point_metadata == PointMetadata({"k": [1, 2]})

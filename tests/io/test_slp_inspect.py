@@ -1086,3 +1086,21 @@ def test_inspect_v3_skeletons_json(tmp_path):
     assert info.required_features == ["skeletons_json"]
     assert info.unsupported_features == []
     assert info.unknown_toplevel == []
+
+
+def test_inspect_labels_with_invalid_point_metadata():
+    """Labels whose point metadata can't be saved can still be inspected."""
+    labels = _make_sample_labels()
+    user = labels[0].instances[0]
+    user.point_metadata["k"] = ["a", "b"]
+    url = "https://example.com/labels.slp"
+    assert inspect_slp_file(url, labels=labels).record_metadata["points"] == {
+        "k": "str"
+    }
+
+    user.points = user.points[:1]  # One value too many.
+    assert inspect_slp_file(url, labels=labels).record_metadata["points"] == {}
+
+    user.point_metadata = {"k": ["a"]}
+    user.point_metadata["k"][0] = [1]  # Not a scalar.
+    assert inspect_slp_file(url, labels=labels).record_metadata["points"] == {}

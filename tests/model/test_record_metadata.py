@@ -499,3 +499,69 @@ def test_remap_point_metadata():
     only_nan = remap_point_metadata(pm_mut, [0], [1], new_n=1)
     assert "k" not in only_nan
     assert only_nan["b"].dtype == bool and only_nan["b"].tolist() == [False]
+
+
+def test_point_metadata_rejects_bad_n_points():
+    """The expected point count must be a non-negative integer."""
+    with pytest.raises(TypeError, match="non-negative int"):
+        PointMetadata(n_points=True)
+    with pytest.raises(ValueError, match="non-negative"):
+        PointMetadata(n_points=-1)
+
+
+def test_point_metadata_inequality_and_unsupported_operands():
+    """Differing keys, lengths and values compare unequal; non-mappings don't merge."""
+    pm = PointMetadata({"a": [1, None]})
+    assert pm != PointMetadata({"b": [1, None]})
+    assert pm != PointMetadata({"a": [1, None, 2]})
+    assert pm != PointMetadata({"a": [None, 1]})
+    assert pm != PointMetadata({"a": [2, None]})
+    assert pm != {"a": [1, None]}  # A list isn't a column.
+    assert pm != 3
+    with pytest.raises(TypeError):
+        pm | 3
+    with pytest.raises(TypeError):
+        3 | pm
+
+
+def test_to_point_metadata_rebinds_empty_to_new_length():
+    """An empty mapping bound to one length can be reused for another, unchanged."""
+    empty = PointMetadata(n_points=2)
+    rebound = to_point_metadata(empty, n_points=3)
+    assert rebound == {} and rebound.n_points == 3
+    assert empty.n_points == 2
+
+
+def test_point_metadata_column_kinds_checks_arrays_changed_in_place():
+    """Object arrays are validated again, since they can be changed in place."""
+    inst = Instance.empty(Skeleton(["A", "B", "C"]))
+
+    inst.point_metadata["k"] = [2**60, None, None]
+    assert point_metadata_column_kinds([inst], "points") == {"k": "int"}
+    inst.point_metadata["k"][1] = 0.5
+    with pytest.raises(TypeError, match=r"'k' in points: .*2\^53"):
+        point_metadata_column_kinds([inst], "points")
+
+    inst.point_metadata["k"] = [1, None, None]
+    inst.point_metadata["k"][1] = 2**63
+    with pytest.raises(OverflowError, match="'k' in points"):
+        point_metadata_column_kinds([inst], "points")
+
+
+def test_point_metadata_column_kinds_empty_skeleton_and_replaced_points():
+    """Zero-node columns have no kind; a length that stops matching raises."""
+    no_nodes = Instance.empty(Skeleton([]))
+    no_nodes.point_metadata["k"] = np.array([], dtype=bool)
+    inst = Instance.empty(Skeleton(["A", "B"]))
+    inst.point_metadata["k"] = ["x", "y"]
+    assert point_metadata_column_kinds([no_nodes, inst], "points") == {"k": "str"}
+
+    inst.points = inst.points[:1]
+    with pytest.raises(ValueError, match="has length 2, expected 1"):
+        point_metadata_column_kinds([inst], "points")
+
+
+def test_remap_point_metadata_drops_float_left_all_missing():
+    """A float column whose remaining nodes are all NaN is omitted."""
+    pm = PointMetadata({"p": [0.5, np.nan]})
+    assert remap_point_metadata(pm, [0], [1], new_n=1) == {}
