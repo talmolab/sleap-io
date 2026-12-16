@@ -2405,7 +2405,7 @@ class Labels:
         return (instance for lf in self.labeled_frames for instance in lf.instances)
 
     def check_metadata(self) -> dict[str, dict[str, str]]:
-        """Check that record metadata uses one kind of value per key in each table.
+        """Check that record and point metadata uses one kind per key in each table.
 
         Each record validates its own metadata values when they are set, but
         whether a key mixes kinds across records (for example `bool` on one
@@ -2413,22 +2413,38 @@ class Labels:
         Saving runs this check before anything is written.
 
         Returns:
-            A dictionary with keys `"instances"`, `"frames"` and `"bboxes"`, each
-            mapping a metadata key to its kind (`"bool"`, `"int"`, `"float"` or
-            `"str"`). Keys whose values are all `None` are omitted.
+            A dictionary with keys `"points"`, `"pred_points"`, `"instances"`,
+            `"frames"` and `"bboxes"`, each mapping a metadata key to its kind
+            (`"bool"`, `"int"`, `"float"` or `"str"`). Keys whose values are all
+            missing (`None` or `NaN` for floats) are omitted.
 
         Raises:
             TypeError: If a key mixes kinds across a table's records, other than
                 `int` with `float`, or mixes floats with integers beyond 2^53.
+            ValueError: If an instance's `point_metadata` doesn't have one value per
+                point, after its `points` were replaced with another length.
+            OverflowError: If an integer in `point_metadata` exceeds signed `int64`.
 
         Notes:
             On lazy-loaded labels this materializes every frame.
         """
-        from sleap_io.model.record_metadata import metadata_column_kinds
+        from sleap_io.model.record_metadata import (
+            metadata_column_kinds,
+            point_metadata_column_kinds,
+        )
 
-        frames = self.labeled_frames
+        frames = list(self.labeled_frames)
+        all_instances = [inst for lf in frames for inst in lf.instances]
+        user_instances = [
+            inst for inst in all_instances if not isinstance(inst, PredictedInstance)
+        ]
+        pred_instances = [
+            inst for inst in all_instances if isinstance(inst, PredictedInstance)
+        ]
         return {
-            "instances": metadata_column_kinds(self.instances, "instances"),
+            "points": point_metadata_column_kinds(user_instances, "points"),
+            "pred_points": point_metadata_column_kinds(pred_instances, "pred_points"),
+            "instances": metadata_column_kinds(all_instances, "instances"),
             "frames": metadata_column_kinds(frames, "frames"),
             "bboxes": metadata_column_kinds(
                 (box for lf in frames for box in lf.bboxes), "bboxes"
@@ -5019,9 +5035,12 @@ class Labels:
         # skeleton's order, otherwise the per-node coordinates/scores would be carried
         # over positionally and silently misaligned (see #447). Reuse the source array
         # type (e.g. PredictedPointsArray) so per-point scores are preserved.
+        from sleap_io.model.record_metadata import remap_point_metadata
+
         source_points = instance.points
         if list(source_points["name"]) == mapped_skeleton.node_names:
             mapped_points = source_points.copy()
+            mapped_point_metadata = instance.point_metadata.copy()
         else:
             new_node_inds, old_node_inds = mapped_skeleton.match_nodes(
                 source_points["name"]
@@ -5033,6 +5052,12 @@ class Labels:
                 mapped_points["labeled"] = False
             mapped_points[new_node_inds] = source_points[old_node_inds]
             mapped_points["name"] = mapped_skeleton.node_names
+            mapped_point_metadata = remap_point_metadata(
+                instance.point_metadata,
+                new_node_inds,
+                old_node_inds,
+                len(mapped_skeleton),
+            )
 
         if type(instance) is PredictedInstance:
             new_instance: Instance | PredictedInstance = PredictedInstance(
@@ -5049,6 +5074,7 @@ class Labels:
                 category_score=instance.category_score,
                 category_embedding=instance.category_embedding,
                 metadata=instance.metadata.copy(),
+                point_metadata=mapped_point_metadata,
             )
         else:
             new_instance = Instance(
@@ -5064,6 +5090,7 @@ class Labels:
                 category_score=instance.category_score,
                 category_embedding=instance.category_embedding,
                 metadata=instance.metadata.copy(),
+                point_metadata=mapped_point_metadata,
             )
         if memo is not None:
             memo[id(instance)] = new_instance

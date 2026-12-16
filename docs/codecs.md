@@ -130,7 +130,9 @@ Each point carries its [flags](model/poses.md#point-flags-and-states):
   estimated location of an occluded point.
 
 Instances and frames with [record metadata](model/poses.md#metadata) get a
-`metadata` dictionary. Version `1.1.0` (sleap-io 0.10) added `labeled`, `metadata`
+`metadata` dictionary, and instances with per-point metadata get a
+`point_metadata` dictionary of per-node lists (`null` for missing entries).
+Version `1.1.0` (sleap-io 0.10) added `labeled`, `metadata`, `point_metadata`
 and the coordinates of hidden points. `from_dict()` clears hidden points'
 coordinates in older dictionaries, since they could be stale.
 

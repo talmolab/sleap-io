@@ -9,6 +9,7 @@ estimated, such as confidence scores.
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from enum import IntEnum
@@ -21,10 +22,13 @@ from sleap_io.model.category import Category, to_category
 from sleap_io.model.embedding import Embedding
 from sleap_io.model.identity import Identity
 from sleap_io.model.record_metadata import (
+    PointMetadata,
     RecordMetadata,
     get_attrs_state,
+    remap_point_metadata,
     set_attrs_state,
     to_metadata,
+    to_point_metadata,
 )
 from sleap_io.model.skeleton import Node, NodeOrIndex, Skeleton, Symmetry
 
@@ -888,6 +892,13 @@ class Track:
         }
 
 
+def _on_setattr_point_metadata(
+    instance: "Instance", attribute: attrs.Attribute, value: Any
+) -> PointMetadata:
+    """Convert and bind `point_metadata` to the instance's point count on set."""
+    return to_point_metadata(value, n_points=len(instance.points))
+
+
 @attrs.define(auto_attribs=True, slots=True, eq=False)
 class Instance:
     """This class represents a ground truth instance such as an animal.
@@ -945,6 +956,11 @@ class Instance:
             ``iscrowd`` or annotation id). Values must be ``bool``, ``int``,
             ``float``, ``str`` or ``None`` (missing); see
             `sleap_io.model.record_metadata`. Empty by default.
+        point_metadata: A mapping from metadata keys to 1-D arrays aligned to
+            the instance's skeleton nodes (length ``len(skeleton)``). Values may
+            be ``bool``, ``int``, ``float`` or ``str`` with ``None`` (or ``NaN``
+            for floats) for missing points; see
+            `sleap_io.model.record_metadata`. Empty by default.
     """
 
     points: PointsArray = attrs.field(eq=attrs.cmp_using(eq=np.array_equal))
@@ -960,6 +976,12 @@ class Instance:
     category_embedding: Embedding | None = attrs.field(default=None, repr=False)
     metadata: RecordMetadata = attrs.field(
         factory=RecordMetadata, converter=to_metadata, repr=False
+    )
+    point_metadata: PointMetadata = attrs.field(
+        factory=PointMetadata,
+        converter=to_point_metadata,
+        on_setattr=_on_setattr_point_metadata,
+        repr=False,
     )
 
     @classmethod
@@ -1052,6 +1074,7 @@ class Instance:
         visible: np.ndarray | bool | None = None,
         labeled: np.ndarray | bool | None = None,
         verified: np.ndarray | bool | None = None,
+        point_metadata: Mapping | None = None,
     ) -> "Instance":
         """Create an instance object from a numpy array.
 
@@ -1095,6 +1118,8 @@ class Instance:
                 scalar). If `None` (the default), every point is labeled.
             verified: Optional boolean `verified` flags of shape `(n_nodes,)` (or a
                 scalar). If `None` (the default), no point is verified.
+            point_metadata: Optional mapping of per-point metadata keys to 1-D
+                arrays or sequences of length `n_nodes`. The arrays are copied.
 
         Returns:
             An `Instance` object with the specified points.
@@ -1111,6 +1136,8 @@ class Instance:
             identity_embedding=identity_embedding,
             category_embedding=category_embedding,
             from_predicted=from_predicted,
+            # Don't share another instance's `PointMetadata` (its copies are deep).
+            point_metadata=copy.copy(point_metadata),
         )
         if _has_flags(visible, labeled, verified):
             if np.may_share_memory(inst.points, points_data):
@@ -1120,12 +1147,19 @@ class Instance:
         return inst
 
     def __attrs_post_init__(self):
-        """Convert the points array after initialization."""
+        """Convert the points array and bind point metadata after initialization."""
         self._upgrade_points()
 
         # Ensure points have node names
         if "name" in self.points.dtype.names and not all(self.points["name"]):
             self.points["name"] = self.skeleton.node_names
+
+        self._bind_point_metadata()
+
+    def _bind_point_metadata(self) -> None:
+        """Validate `point_metadata` lengths against `self.points` and bind it."""
+        bound = to_point_metadata(self.point_metadata, n_points=len(self.points))
+        object.__setattr__(self, "point_metadata", bound)
 
     def _upgrade_points(self):
         """Convert the points to the current structured dtype if needed.
@@ -1157,6 +1191,7 @@ class Instance:
         """
         set_attrs_state(self, state)
         self._upgrade_points()
+        self._bind_point_metadata()
 
     def numpy(
         self,
@@ -1635,7 +1670,7 @@ class Instance:
             self.points["xy"][inds] = np.nan
 
     def _apply_point_permutation(self, perm: list[int]) -> None:
-        """Permute all non-`name` fields of `self.points` in place.
+        """Permute all non-`name` fields of `self.points` and `point_metadata` in place.
 
         Args:
             perm: A validated permutation of `range(len(self.skeleton))` such that
@@ -1644,6 +1679,8 @@ class Instance:
         for field_name in self.points.dtype.names:
             if field_name != "name":
                 self.points[field_name] = self.points[field_name][perm]
+        for key, values in list(self.point_metadata.items()):
+            self.point_metadata._set_raw(key, values[perm])
 
     def swap_points(
         self,
@@ -1656,9 +1693,9 @@ class Instance:
     ) -> None:
         """Swap keypoint data between pairs of nodes in place.
 
-        Swaps all point fields (`xy`, `visible`, `verified`, `labeled`, and `score`
-        on `PredictedInstance`) while keeping `points["name"]` aligned with
-        `skeleton.node_names`.
+        Swaps all point fields (`xy`, `visible`, `verified`, `labeled`, `score`
+        on `PredictedInstance`, and every column in `point_metadata`) while
+        keeping `points["name"]` aligned with `skeleton.node_names`.
 
         Args:
             pairs: Which pairs of nodes to swap:
@@ -1691,9 +1728,10 @@ class Instance:
     ) -> None:
         """Permute keypoint data across nodes in place.
 
-        Permutes all point fields (`xy`, `visible`, `verified`, `labeled`, and
-        `score` on `PredictedInstance`) atomically while keeping `points["name"]`
-        aligned with `skeleton.node_names`.
+        Permutes all point fields (`xy`, `visible`, `verified`, `labeled`,
+        `score` on `PredictedInstance`, and every column in `point_metadata`)
+        atomically while keeping `points["name"]` aligned with
+        `skeleton.node_names`.
 
         Args:
             mapping: Either:
@@ -1741,8 +1779,11 @@ class Instance:
         # Find correspondences.
         new_node_inds, old_node_inds = self.skeleton.match_nodes(self.points["name"])
 
-        # Update the points.
+        # Update the points and per-point metadata.
         self.points = self._remap_points(new_node_inds, old_node_inds, unmapped)
+        self.point_metadata = remap_point_metadata(
+            self.point_metadata, new_node_inds, old_node_inds, len(self.skeleton)
+        )
 
     def replace_skeleton(
         self,
@@ -1785,8 +1826,11 @@ class Instance:
         # Find correspondences.
         new_node_inds, old_node_inds = self.skeleton.match_nodes(old_node_names)
 
-        # Update the points.
+        # Update the points and per-point metadata.
         self.points = self._remap_points(new_node_inds, old_node_inds, unmapped)
+        self.point_metadata = remap_point_metadata(
+            self.point_metadata, new_node_inds, old_node_inds, len(self.skeleton)
+        )
 
     def _remap_points(
         self, new_node_inds: list[int], old_node_inds: list[int], unmapped: str
@@ -1993,6 +2037,8 @@ class PredictedInstance(Instance):
         category_embedding: An optional classification `Embedding` (see
             `Instance.category_embedding`).
         metadata: A dictionary of per-instance values (see `Instance.metadata`).
+        point_metadata: A mapping of per-point metadata columns aligned to the
+            skeleton nodes (see `Instance.point_metadata`).
     """
 
     points: PredictedPointsArray = attrs.field(eq=attrs.cmp_using(eq=np.array_equal))
@@ -2009,6 +2055,12 @@ class PredictedInstance(Instance):
     category_embedding: Embedding | None = attrs.field(default=None, repr=False)
     metadata: RecordMetadata = attrs.field(
         factory=RecordMetadata, converter=to_metadata, repr=False
+    )
+    point_metadata: PointMetadata = attrs.field(
+        factory=PointMetadata,
+        converter=to_point_metadata,
+        on_setattr=_on_setattr_point_metadata,
+        repr=False,
     )
 
     def __repr__(self) -> str:
@@ -2101,6 +2153,7 @@ class PredictedInstance(Instance):
         visible: np.ndarray | bool | None = None,
         labeled: np.ndarray | bool | None = None,
         verified: np.ndarray | bool | None = None,
+        point_metadata: Mapping | None = None,
     ) -> "PredictedInstance":
         """Create a predicted instance object from a numpy array.
 
@@ -2124,6 +2177,8 @@ class PredictedInstance(Instance):
             labeled: Optional `labeled` flags. Set `False` for nodes the model has no
                 output for (for example, a partial-skeleton model).
             verified: Optional `verified` flags.
+            point_metadata: Optional mapping of per-point metadata keys to 1-D
+                arrays or sequences of length `n_nodes`. The arrays are copied.
 
         Returns:
             A `PredictedInstance` with the specified points.
@@ -2150,6 +2205,8 @@ class PredictedInstance(Instance):
             identity_embedding=identity_embedding,
             category_embedding=category_embedding,
             from_predicted=from_predicted,
+            # Don't share another instance's `PointMetadata` (its copies are deep).
+            point_metadata=copy.copy(point_metadata),
         )
 
     def numpy(

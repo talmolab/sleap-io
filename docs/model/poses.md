@@ -595,10 +595,46 @@ source annotation id:
   image ids, `iscrowd`, `area`, `num_keypoints`) and writes it back on save.
 
 !!! note
-    SLP format 3.0 stores instance, frame and bounding box metadata as typed
-    columns (see [Record Metadata](../formats/slp.md#record-metadata)), including
-    through lazy saves; a save with the default `slp_version="auto"` writes format
-    3.0 when there is any. `slp_version="v2"` drops all metadata with a warning.
+    SLP format 3.0 stores point, instance, frame and bounding box metadata as
+    typed columns (see [Record Metadata](../formats/slp.md#record-metadata)),
+    including through lazy saves; a save with the default `slp_version="auto"`
+    writes format 3.0 when there is any. `slp_version="v2"` drops all metadata
+    with a warning.
+
+### Per-point metadata
+
+`Instance` and `PredictedInstance` also carry a `point_metadata` mapping from
+string keys to 1-D NumPy arrays of length `len(skeleton)`, one value per node:
+
+```pycon
+>>> import numpy as np
+>>> import sleap_io as sio
+>>> skeleton = sio.Skeleton(["head", "thorax", "tail"])
+>>> inst = sio.PredictedInstance.from_numpy(
+...     np.array([[10, 20], [30, 40], [50, 60]]),
+...     skeleton=skeleton,
+...     point_metadata={
+...         "p_visible": np.array([0.95, 0.80, np.nan]),
+...         "in_crop": np.array([True, True, False]),
+...     },
+... )
+>>> inst.point_metadata["tag"] = ["clear", None, "occluded"]
+>>> print(inst.point_metadata["p_visible"])
+
+```
+
+- Keys follow the same rules as `metadata` (non-empty strings without `/`, NUL,
+  `.` or `..`).
+- Values must be 1-D arrays or sequences of `bool`, `int`, `float`, `str` or
+  `None` with length equal to `len(skeleton)`. Float columns represent missing
+  entries as `np.nan`; sparse `bool`, `int` and `str` columns use `object`
+  arrays holding `None` for missing entries.
+- Each key must hold one kind across all user points (`/points`) and one kind
+  across all predicted points (`/pred_points`), checked by
+  [`Labels.check_metadata()`][sleap_io.Labels.check_metadata] and before saving.
+- `swap_points()`, `permute_points()`, `update_skeleton()`, `replace_skeleton()`,
+  `Labels.reorder_nodes()` and `Labels.merge()` keep `point_metadata` aligned
+  with the skeleton nodes (unmapped nodes become missing).
 
 ---
 
@@ -638,6 +674,7 @@ classDiagram
         +float identity_score
         +Embedding identity_embedding
         +dict metadata
+        +dict point_metadata
         +numpy() ndarray
         +n_visible: int
         +n_labeled: int

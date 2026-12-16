@@ -31,6 +31,7 @@ from sleap_io.io.slp import (
     _column_carry,
     _ColumnCarry,
     _metadata_record,
+    _point_metadata_slice,
     _point_row_owners,
 )
 from sleap_io.model.instance import PointState, compute_point_states
@@ -72,6 +73,8 @@ class LazyDataStore:
         instance_metadata: Metadata columns of `/instances`, by key (see
             `sleap_io.io.slp._read_metadata_columns`).
         frame_metadata: Metadata columns of `/frames`, by key.
+        point_metadata: Metadata columns of `/points`, by key.
+        pred_point_metadata: Metadata columns of `/pred_points`, by key.
         annotation_carry: Unknown columns of the ROI, mask and label image tables
             and of the identity and category links, keyed by the annotation objects
             held here (see `sleap_io.io.slp._ColumnCarry`), or `None`.
@@ -93,10 +96,12 @@ class LazyDataStore:
     format_id: float
     _source_path: str | None = attrs.field(default=None, alias="source_path")
 
-    # Per-record metadata columns, held beside the fixed raw layouts so a lazy save
-    # keeps them: key -> (values, present or None).
+    # Per-record and per-point metadata columns, held beside the fixed raw layouts
+    # so a lazy save keeps them: key -> (values, present or None).
     instance_metadata: dict = attrs.field(factory=dict, repr=False)
     frame_metadata: dict = attrs.field(factory=dict, repr=False)
+    point_metadata: dict = attrs.field(factory=dict, repr=False)
+    pred_point_metadata: dict = attrs.field(factory=dict, repr=False)
 
     # Per-frame annotation lookups: (video_idx, frame_idx) -> list[annotation]
     # These are eagerly loaded from HDF5 but attached to frames lazily.
@@ -249,6 +254,8 @@ class LazyDataStore:
             source_path=self._source_path,
             instance_metadata=_copy_metadata_columns(self.instance_metadata),
             frame_metadata=_copy_metadata_columns(self.frame_metadata),
+            point_metadata=_copy_metadata_columns(self.point_metadata),
+            pred_point_metadata=_copy_metadata_columns(self.pred_point_metadata),
             # Keyed by the original annotation objects, so a save of the copy's
             # deep-copied annotations warns and drops these columns.
             annotation_carry=self.annotation_carry,
@@ -408,6 +415,11 @@ class LazyDataStore:
         if instance_type == InstanceType.USER:
             pts_data = self.points_data[point_id_start:point_id_end]
             points_array = self._make_points_array(pts_data, skeleton)
+            point_metadata = (
+                _point_metadata_slice(self.point_metadata, point_id_start, point_id_end)
+                if self.point_metadata
+                else None
+            )
             return Instance(
                 points=points_array,
                 skeleton=skeleton,
@@ -420,10 +432,18 @@ class LazyDataStore:
                 category_score=category_score,
                 category_embedding=category_embedding,
                 metadata=metadata,
+                point_metadata=point_metadata,
             )
         else:  # PREDICTED
             pts_data = self.pred_points_data[point_id_start:point_id_end]
             points_array = self._make_predicted_points_array(pts_data, skeleton)
+            point_metadata = (
+                _point_metadata_slice(
+                    self.pred_point_metadata, point_id_start, point_id_end
+                )
+                if self.pred_point_metadata
+                else None
+            )
             return PredictedInstance(
                 points=points_array,
                 skeleton=skeleton,
@@ -437,6 +457,7 @@ class LazyDataStore:
                 category_score=category_score,
                 category_embedding=category_embedding,
                 metadata=metadata,
+                point_metadata=point_metadata,
             )
 
     def _make_points_array(
