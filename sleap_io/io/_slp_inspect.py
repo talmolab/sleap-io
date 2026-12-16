@@ -838,6 +838,8 @@ def _inspect_record_metadata_from_hdf5(f: h5py.File) -> dict[str, dict[str, str]
             if not isinstance(ds, h5py.Dataset) or ds.ndim != 1:
                 continue
             kind = _dtype_to_metadata_kind(ds.dtype)
+            if kind == "int" and slp._declares_bool_kind(ds):
+                kind = "bool"
             if kind is not None:
                 kinds[key] = kind
         result[table] = kinds

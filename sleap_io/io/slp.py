@@ -6001,6 +6001,18 @@ _METADATA_DTYPES = {"bool": "?", "int": "i8", "float": "f8", "str": object}
 _METADATA_PLACEHOLDERS = {"bool": False, "int": 0, "float": np.nan, "str": ""}
 
 
+def _declares_bool_kind(ds: h5py.Dataset) -> bool:
+    """Whether an integer metadata `values` dataset holds booleans.
+
+    Writers without an HDF5 boolean type (sleap-io.js) store boolean keys as
+    `uint8` with the attribute `kind = "bool"` on the `values` dataset.
+    """
+    kind = ds.attrs.get("kind")
+    if isinstance(kind, (bytes, np.bytes_)):
+        kind = kind.decode("utf-8", "replace")
+    return kind == "bool"
+
+
 def _read_metadata_columns(
     node: h5py.Group | h5py.Dataset, table: str, n: int
 ) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
@@ -6033,6 +6045,8 @@ def _read_metadata_columns(
             values = ds.asstr()[()]
         elif ds.dtype.kind in "biuf":
             values = ds[()]
+            if ds.dtype.kind in "iu" and _declares_bool_kind(ds):
+                values = values.astype(bool)
         else:
             continue
         if values.ndim != 1:
