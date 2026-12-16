@@ -4893,11 +4893,9 @@ def test_video_backend_pickle_while_reading(centered_pair_low_quality_path, plug
     assert restored._open_reader is None
 
 
-def test_pyav_reader_closes_once(centered_pair_low_quality_path):
-    """Closing a PyAV reader again, as imageio does, does not collect garbage again."""
-    backend = MediaVideo(centered_pair_low_quality_path, plugin="pyav")
-    frame = backend[0]
-    reader = backend._open_reader
+@pytest.fixture
+def full_collections():
+    """Record the full garbage collections that run while the test does."""
     collections = []
 
     def count_full_collections(phase: str, info: dict) -> None:
@@ -4905,16 +4903,108 @@ def test_pyav_reader_closes_once(centered_pair_low_quality_path):
             collections.append(info)
 
     gc.callbacks.append(count_full_collections)
-    try:
-        backend.close()
-        reader.close()
-        del reader
-    finally:
-        gc.callbacks.remove(count_full_collections)
-    assert len(collections) == 1
+    yield collections
+    gc.callbacks.remove(count_full_collections)
+
+
+def test_pyav_reader_closes_once(centered_pair_low_quality_path, full_collections):
+    """Closing a PyAV reader again, as imageio does, does not collect garbage again."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="pyav")
+    frame = backend[0]
+    reader = backend._open_reader
+    # A filter graph is a reference cycle that imageio's close collects.
+    reader.set_video_filter(filter_sequence=[("null", "")])
+    backend.close()
+    reader.close()
+    del reader
+    assert len(full_collections) == 1
 
     # A reader opened afterwards reads as before.
     assert_equal(backend[0], frame)
+    backend.close()
+
+
+def test_pyav_metadata_read_does_not_collect_garbage(
+    centered_pair_low_quality_path, full_collections
+):
+    """Closing a PyAV reader with no filter graph runs no full collection."""
+    backend = MediaVideo(centered_pair_low_quality_path, plugin="pyav")
+    assert backend.shape == (1100, 384, 384, 1)
+    assert backend._open_reader is None
+    frame = backend[0]
+    backend.close()
+    assert len(full_collections) == 0
+    assert_equal(backend[0], frame)
+    backend.close()
+
+
+class _InterleavingHDF5Video(HDF5Video):
+    """An HDF5Video whose first metadata read ends during a frame read elsewhere.
+
+    The metadata read, on the thread named "metadata", waits in `num_frames` until
+    a frame read on another thread has the frame dataset, and that frame read then
+    waits for the metadata read to end before it reads from the dataset.
+    """
+
+    def start(self) -> None:
+        """Set up the events and start the metadata read."""
+        self.metadata_started = threading.Event()
+        self.frame_read_has_dataset = threading.Event()
+        self.metadata_thread = threading.Thread(
+            target=lambda: self.shape, name="metadata"
+        )
+        self.metadata_thread.start()
+        assert self.metadata_started.wait(5)
+
+    @property
+    def num_frames(self) -> int:
+        """Wait for the frame read on the metadata read's first call."""
+        if threading.current_thread().name == "metadata":
+            self.metadata_started.set()
+            self.frame_read_has_dataset.wait(5)
+        return super().num_frames
+
+    def _frame_dataset(self):
+        """Hand out the dataset to a frame read only once the metadata read ended."""
+        ds, f = super()._frame_dataset()
+        if threading.current_thread().name != "metadata":
+            self.frame_read_has_dataset.set()
+            self.metadata_thread.join(5)
+        return ds, f
+
+
+@pytest.mark.parametrize(
+    "method", ["get_frame_raw_bytes", "read_test_frame", "read_crop", "read_crops"]
+)
+def test_hdf5_metadata_read_keeps_reader_of_frame_read(
+    tmp_path, slp_minimal_pkg, method
+):
+    """A metadata read does not close the reader a frame read on another thread has.
+
+    Each of these reads a frame with the backend's reader, and holds it so that a
+    metadata read that opened the reader and ends meanwhile leaves it open.
+    """
+    if method.startswith("read_crop"):
+        data = np.arange(3 * 48 * 64, dtype=np.uint8).reshape(3, 48, 64, 1)
+        path = tmp_path / "chunked.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("video", data=data, chunks=(1, 16, 16, 1))
+        filename, dataset = str(path), "video"
+        args = (
+            (0, (5, 5, 30, 30)) if method == "read_crop" else ([0, 1], (5, 5, 30, 30))
+        )
+    else:
+        filename, dataset = slp_minimal_pkg, "video0/video"
+        args = (0,) if method == "get_frame_raw_bytes" else ()
+    expected = getattr(HDF5Video(filename=filename, dataset=dataset), method)(*args)
+    assert expected is not None
+
+    backend = _InterleavingHDF5Video(filename=filename, dataset=dataset)
+    backend.close()
+    backend.start()
+    assert_equal(getattr(backend, method)(*args), expected)
+    backend.metadata_thread.join(5)
+    assert backend.shape[0] == len(HDF5Video(filename=filename, dataset=dataset))
     backend.close()
 
 
