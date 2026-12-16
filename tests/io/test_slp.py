@@ -16581,3 +16581,27 @@ def test_point_metadata_reads_columns_from_other_writers(tmp_path, lazy):
     assert second.point_metadata["u64"].dtype == np.int64
     assert first.point_metadata["nan"].tolist() == [0.5, 1.5, 2.5]
     assert "nan" not in second.point_metadata
+
+
+class _CountingLabels(Labels):
+    """Labels that count `check_metadata` calls."""
+
+    n_checks = 0
+
+    def check_metadata(self):
+        """Count the call, then check as usual."""
+        type(self).n_checks += 1
+        return super().check_metadata()
+
+
+def test_save_checks_metadata_kinds_once(tmp_path):
+    """A save checks metadata kinds once for the layout, the checks and the write."""
+    labels = _labels_with_point_metadata()
+    counting = _CountingLabels(
+        labels.labeled_frames, videos=labels.videos, skeletons=labels.skeletons
+    )
+    with pytest.warns(SlpLayoutWarning):
+        save_slp(counting, str(tmp_path / "once.slp"))
+    assert _CountingLabels.n_checks == 1
+    loaded = load_slp(str(tmp_path / "once.slp")).labeled_frames[0].instances[0]
+    assert loaded.point_metadata["in_crop"].tolist() == [True, True, False]

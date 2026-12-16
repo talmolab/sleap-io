@@ -112,7 +112,7 @@ import zlib
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from enum import Enum, IntEnum
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, NamedTuple
 
@@ -187,7 +187,6 @@ from sleap_io.model.record_metadata import (
     PointMetadata,
     metadata_column_kinds,
     point_metadata_column,
-    point_metadata_column_kinds,
 )
 from sleap_io.model.roi import ROI, PredictedROI, UserROI
 from sleap_io.model.skeleton import Skeleton
@@ -478,7 +477,7 @@ def _v3_content(labels: Labels) -> list[str]:
             ):
                 unknown.append(f"/{table}")
     else:
-        has_metadata = any(labels.check_metadata().values())
+        has_metadata = any(_metadata_kinds(labels).values())
         unknown = []
         carry = getattr(labels, "_carried_columns", None)
     if carry is not None:
@@ -6668,6 +6667,42 @@ def _warn_occluded_points(labels: Labels) -> None:
         )
 
 
+# Metadata kinds checked so far by the save running in this context, by labels id:
+# `(labels, kinds)`, or `None` outside a save (see `_metadata_kinds`).
+_SAVE_METADATA_KINDS: ContextVar[dict[int, tuple] | None] = ContextVar(
+    "_SAVE_METADATA_KINDS", default=None
+)
+
+
+def _memoize_metadata_kinds(func: Callable) -> Callable:
+    """Check each labels' metadata kinds once during a call of `func`."""
+
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        token = _SAVE_METADATA_KINDS.set({})
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _SAVE_METADATA_KINDS.reset(token)
+
+    return wrapper
+
+
+def _metadata_kinds(labels: Labels) -> dict[str, dict[str, str]]:
+    """Return `labels.check_metadata()`, computed once per save.
+
+    Checking point metadata kinds normalizes every object column, so a save checks
+    them once, for choosing the layout, refusing invalid kinds and writing.
+    """
+    memo = _SAVE_METADATA_KINDS.get()
+    if memo is None:
+        return labels.check_metadata()
+    hit = memo.get(id(labels))
+    if hit is None or hit[0] is not labels:
+        hit = memo[id(labels)] = (labels, labels.check_metadata())
+    return hit[1]
+
+
 def _check_dropped_metadata(labels: Labels, *, legacy_format: bool) -> None:
     """Check record and point metadata kinds, then warn if the layout drops them.
 
@@ -6681,7 +6716,7 @@ def _check_dropped_metadata(labels: Labels, *, legacy_format: bool) -> None:
         TypeError: If a metadata key mixes kinds across a table's records (see
             `Labels.check_metadata`).
     """
-    kinds = labels.check_metadata()
+    kinds = _metadata_kinds(labels)
     if legacy_format and any(kinds.values()):
         warnings.warn(
             "Point, instance, frame and bounding box metadata can't be stored in the "
@@ -7816,16 +7851,11 @@ def write_lfs(
         )
         instances = _with_carried_columns(instances, carry, "instances", all_instances)
         frames = _with_carried_columns(frames, carry, "frames", lfs)
-        point_metadata = _point_metadata_columns(
-            user_points, point_metadata_column_kinds(user_points, "points")
-        )
-        pred_point_metadata = _point_metadata_columns(
-            pred_points, point_metadata_column_kinds(pred_points, "pred_points")
-        )
-        instance_metadata = _metadata_columns(
-            all_instances, metadata_column_kinds(all_instances, "instances")
-        )
-        frame_metadata = _metadata_columns(lfs, metadata_column_kinds(lfs, "frames"))
+        kinds = _metadata_kinds(labels)
+        point_metadata = _point_metadata_columns(user_points, kinds["points"])
+        pred_point_metadata = _point_metadata_columns(pred_points, kinds["pred_points"])
+        instance_metadata = _metadata_columns(all_instances, kinds["instances"])
+        frame_metadata = _metadata_columns(lfs, kinds["frames"])
 
     with h5py.File(labels_path, "a") as f:
         _write_pose_tables(
@@ -14140,6 +14170,7 @@ def _write_lazy_tables(
     _restore_unknown_hdf5(labels_path, unknown_stash)
 
 
+@_memoize_metadata_kinds
 def write_labels(
     labels_path: str,
     labels: Labels,

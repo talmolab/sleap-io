@@ -14424,3 +14424,28 @@ def test_infer_input_format_jabs_h5(tmp_path):
     with h5py.File(jabs_path, "w") as f:
         f.create_group("poseest")
     assert _infer_input_format(jabs_path) == "jabs"
+
+
+def test_show_lf_point_metadata(tmp_path):
+    """`sio show --lf N` shows point metadata in text and JSON."""
+    skel = Skeleton(["a", "b"])
+    inst = Instance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0]]),
+        skel,
+        point_metadata={"p": [0.5, np.nan], "tag": ["x", None]},
+    )
+    video = Video("v.mp4", open_backend=False)
+    path = tmp_path / "pm.slp"
+    save_slp(
+        Labels([LabeledFrame(video, 0, instances=[inst])]), str(path), slp_version="v3"
+    )
+
+    res = CliRunner().invoke(cli, ["show", str(path), "--lf", "0", "--no-open-videos"])
+    assert res.exit_code == 0, res.output
+    assert "Point metadata: p=[0.5, None], tag=['x', None]" in _strip_ansi(res.output)
+
+    data = _invoke_json(["show", str(path), "--json", "--lf", "0", "--no-open-videos"])
+    assert data["labeled_frame"]["instances"][0]["point_metadata"] == {
+        "p": [0.5, None],
+        "tag": ["x", None],
+    }
