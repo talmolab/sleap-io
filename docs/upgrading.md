@@ -32,6 +32,11 @@ with sio.v3_defaults():                            # all newer defaults at once
 
 Points marked as not labeled, occluded estimates and record metadata can only be saved in format 3.0, which is why the readings that create them are opt-in. Labels built in memory or loaded from format 3.0 can hold occluded estimates without opting in, and a save of such labels writes format 3.0 with a warning.
 
+Metadata on single points (`Instance.point_metadata`, new in 0.10.0a4) is also stored only in format 3.0, so labels that hold any are saved in it, with a `SlpLayoutWarning`; `slp_version="v2"` drops it with a warning. Two things to check:
+
+- **Older 0.10 pre-releases lose it.** 0.10.0a3 opens a file with point metadata, but drops it when it saves the file again. So does sleap-io.js up to 0.6.0-alpha.6.
+- **`Labels.check_metadata()` returns two more tables**, `"points"` and `"pred_points"`. It can now also raise `ValueError` (a column that no longer has one value per point) and `OverflowError` (an integer beyond 64 bits), not only `TypeError`.
+
 ## Changes that remain
 
 These hold whatever you opt in to. Only the last one can raise an error.
