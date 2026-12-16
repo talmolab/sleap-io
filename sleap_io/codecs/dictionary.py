@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from sleap_io.model.instance import Instance, PredictedInstance, Track
 from sleap_io.model.labels import Labels
+from sleap_io.model.record_metadata import normalize_metadata_value
 from sleap_io.model.video import Video
 
 if TYPE_CHECKING:
@@ -26,6 +27,20 @@ if TYPE_CHECKING:
 # Version of the dictionary layout. 1.1.0 added the `labeled` point key and
 # `metadata`, and keeps the coordinates of hidden points (occluded estimates).
 DICT_FORMAT_VERSION = "1.1.0"
+
+
+def _serialize_point_metadata(pt_md: dict[str, Any]) -> dict[str, list[Any]]:
+    """Serialize `PointMetadata` arrays to JSON-safe Python lists (`NaN` -> `None`)."""
+    serialized: dict[str, list[Any]] = {}
+    for key, arr in pt_md.items():
+        vals: list[Any] = []
+        for raw in arr.tolist():
+            val = normalize_metadata_value(raw)
+            if isinstance(val, float) and math.isnan(val):
+                val = None
+            vals.append(val)
+        serialized[key] = vals
+    return serialized
 
 
 def to_dict(
@@ -213,13 +228,9 @@ def to_dict(
                 if instance.metadata:
                     instance_dict["metadata"] = dict(instance.metadata)
                 if instance.point_metadata:
-                    instance_dict["point_metadata"] = {
-                        k: [
-                            None if (isinstance(v, float) and math.isnan(v)) else v
-                            for v in arr.tolist()
-                        ]
-                        for k, arr in instance.point_metadata.items()
-                    }
+                    instance_dict["point_metadata"] = _serialize_point_metadata(
+                        instance.point_metadata
+                    )
 
                 instances_list.append(instance_dict)
 
@@ -369,13 +380,7 @@ def _build_labeled_frames_lazy(
             if pt_md_cols:
                 pt_md = _point_metadata_slice(pt_md_cols, point_start, point_end)
                 if pt_md:
-                    instance_dict["point_metadata"] = {
-                        k: [
-                            None if (isinstance(v, float) and math.isnan(v)) else v
-                            for v in arr.tolist()
-                        ]
-                        for k, arr in pt_md.items()
-                    }
+                    instance_dict["point_metadata"] = _serialize_point_metadata(pt_md)
 
             instances_list.append(instance_dict)
 

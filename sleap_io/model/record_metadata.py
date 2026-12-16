@@ -406,11 +406,11 @@ def _point_values_equal(a: Any, b: Any) -> bool:
             if x is None or y is None:
                 if x is not y:
                     return False
-            elif isinstance(x, bool) != isinstance(y, bool):
+            elif isinstance(x, (bool, np.bool_)) != isinstance(y, (bool, np.bool_)):
                 return False
             elif (
-                isinstance(x, float)
-                and isinstance(y, float)
+                isinstance(x, (float, np.floating))
+                and isinstance(y, (float, np.floating))
                 and np.isnan(x)
                 and np.isnan(y)
             ):
@@ -757,7 +757,9 @@ def remap_point_metadata(
             has_present = False
             for dst, val in zip(new_node_inds, old_arr[old_node_inds].tolist()):
                 new_arr[dst] = val
-                if val is not None and not (isinstance(val, float) and np.isnan(val)):
+                if val is not None and not (
+                    isinstance(val, (float, np.floating)) and np.isnan(val)
+                ):
                     has_present = True
             if not has_present:
                 continue

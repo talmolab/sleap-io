@@ -991,3 +991,11 @@ def test_dict_codec_point_metadata_round_trip(tmp_path):
     d_lazy = to_dict(load_slp(str(path), lazy=True))
     d_eager = to_dict(load_slp(str(path), lazy=False))
     assert json.dumps(d_lazy["labeled_frames"]) == json.dumps(d_eager["labeled_frames"])
+
+    # In-place np.float32(nan) inside an object column serializes to JSON null.
+    inst.point_metadata["mut"] = [1 if i == 0 else None for i in range(n_nodes)]
+    inst.point_metadata["mut"][1] = np.float32(np.nan)
+    d_mut = to_dict(labels)
+    pt_mut = d_mut["labeled_frames"][0]["instances"][0]["point_metadata"]["mut"]
+    json.dumps(pt_mut, allow_nan=False)
+    assert pt_mut[0] == 1 and pt_mut[1] is None

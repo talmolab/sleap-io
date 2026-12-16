@@ -16507,3 +16507,23 @@ def test_point_metadata_reader_resilience_and_unknown_columns(tmp_path):
         f["points/metadata/in_crop"].create_dataset("values", data=np.array([True]))
     with pytest.raises(ValueError, match=r"/points/metadata/in_crop doesn't have"):
         load_slp(str(path))
+
+
+def test_point_metadata_inplace_numpy_nan_in_object_array(tmp_path):
+    """In-place np.float32(nan) in an object column writes present=False cleanly."""
+    skel = Skeleton(["A", "B"])
+    video = Video("v.mp4", open_backend=False)
+    inst = Instance.from_numpy(np.array([[1.0, 2.0], [3.0, 4.0]]), skeleton=skel)
+    inst.point_metadata["k"] = [1, None]
+    inst.point_metadata["k"][1] = np.float32(np.nan)
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=[inst])])
+
+    path = tmp_path / "mutated_nan.slp"
+    save_slp(labels, str(path), slp_version="v3")
+    with h5py.File(path, "r") as f:
+        assert f["points/metadata/k/values"].dtype == np.float64
+        assert_equal(f["points/metadata/k/values"][()], [1.0, np.nan])
+        assert_equal(f["points/metadata/k/present"][()], [True, False])
+
+    loaded = load_slp(str(path))
+    assert_equal(loaded[0].instances[0].point_metadata["k"], [1.0, np.nan])

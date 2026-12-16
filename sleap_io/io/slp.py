@@ -186,6 +186,7 @@ from sleap_io.model.preview import (
 from sleap_io.model.record_metadata import (
     PointMetadata,
     metadata_column_kinds,
+    normalize_metadata_value,
     point_metadata_column_kinds,
 )
 from sleap_io.model.roi import ROI, PredictedROI, UserROI
@@ -6220,10 +6221,11 @@ def _point_metadata_columns(
                 else:
                     lst = arr.tolist()
                     if kinds[key] == "str" and None not in lst:
-                        values[offset:end] = lst
+                        values[offset:end] = [str(v) for v in lst]
                         present[offset:end] = True
                     else:
-                        for i, val in enumerate(lst):
+                        for i, raw_val in enumerate(lst):
+                            val = normalize_metadata_value(raw_val)
                             if val is None or (
                                 isinstance(val, float) and np.isnan(val)
                             ):

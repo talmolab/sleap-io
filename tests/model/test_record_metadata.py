@@ -487,3 +487,15 @@ def test_remap_point_metadata():
     # Disjoint mapping drops empty columns and sets n_points.
     disjoint = remap_point_metadata(pm, [], [], new_n=4)
     assert disjoint == {} and disjoint.n_points == 4
+
+    # In-place numpy scalars (np.float32(nan), np.bool_) in object arrays.
+    pm_mut = PointMetadata({"k": [1, None], "b": [True, None]}, n_points=2)
+    pm_mut["k"][1] = np.float32(np.nan)
+    pm_mut["b"][1] = np.bool_(False)
+    pm_ref = PointMetadata({"k": [1.0, np.nan], "b": [True, False]}, n_points=2)
+    assert pm_mut == pm_ref
+    assert pm_mut != PointMetadata({"k": [1.0, np.nan], "b": [1, 0]}, n_points=2)
+    # Remapping only the np.float32(nan) node treats it as missing and omits `k`.
+    only_nan = remap_point_metadata(pm_mut, [0], [1], new_n=1)
+    assert "k" not in only_nan
+    assert only_nan["b"].dtype == bool and only_nan["b"].tolist() == [False]
