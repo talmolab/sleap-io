@@ -248,8 +248,9 @@ class SlpFileInfo:
         legacy_points: For ``effective_format_id < 3.0``, dict with
             ``stale_hidden_coords``, ``visible_nan``, and ``total_affected``;
             ``None`` for format ``>= 3.0`` or unknown format.
-        record_metadata: Mapping of ``{"frames": {...}, "instances": {...},
-            "bboxes": {...}}`` giving each metadata key's scalar kind.
+        record_metadata: Mapping of ``{"points": {...}, "pred_points": {...},
+            "frames": {...}, "instances": {...}, "bboxes": {...}}`` giving each
+            metadata key's scalar kind.
         v3_reasons: Human-readable descriptions of content requiring SLP 3.0.
         resave_layout: Layout (``"v2"`` or ``"v3"``) that
             ``save_slp(..., slp_version="auto")`` would write.
@@ -812,9 +813,15 @@ def _inspect_points_from_hdf5(
 
 
 def _inspect_record_metadata_from_hdf5(f: h5py.File) -> dict[str, dict[str, str]]:
-    """Read per-record metadata column kinds directly from HDF5 dataset dtypes."""
-    result: dict[str, dict[str, str]] = {"frames": {}, "instances": {}, "bboxes": {}}
-    for table in ("frames", "instances", "bboxes"):
+    """Read per-record and per-point metadata column kinds directly from HDF5."""
+    result: dict[str, dict[str, str]] = {
+        "points": {},
+        "pred_points": {},
+        "frames": {},
+        "instances": {},
+        "bboxes": {},
+    }
+    for table in ("points", "pred_points", "frames", "instances", "bboxes"):
         if table not in f:
             continue
         node = f[table]
@@ -1004,7 +1011,7 @@ def _build_v3_reasons(
     if n_unlabeled:
         reasons.append(f"{n_unlabeled} point(s) marked as not labeled")
     if any(bool(cols) for cols in record_metadata.values()):
-        reasons.append("metadata on instances, frames or bounding boxes")
+        reasons.append("metadata on points, instances, frames or bounding boxes")
     if unknown_columns:
         reasons.append(
             "unknown columns kept from a newer file ("
@@ -1156,6 +1163,8 @@ def _synthesize_slp_info_from_labels(labels: Labels) -> SlpFileInfo:
     tables: list[TableInfo] = []
     unknown_columns: dict[str, list[str]] = {}
     record_metadata: dict[str, dict[str, str]] = {
+        "points": {},
+        "pred_points": {},
         "frames": {},
         "instances": {},
         "bboxes": {},
@@ -1210,6 +1219,16 @@ def _synthesize_slp_info_from_labels(labels: Labels) -> SlpFileInfo:
                     raw_legacy,
                 )
 
+        record_metadata["points"] = {
+            k: kind
+            for k, (vals, _) in store.point_metadata.items()
+            if (kind := _dtype_to_metadata_kind(vals.dtype)) is not None
+        }
+        record_metadata["pred_points"] = {
+            k: kind
+            for k, (vals, _) in store.pred_point_metadata.items()
+            if (kind := _dtype_to_metadata_kind(vals.dtype)) is not None
+        }
         record_metadata["frames"] = {
             k: kind
             for k, (vals, _) in store.frame_metadata.items()
@@ -1250,12 +1269,20 @@ def _synthesize_slp_info_from_labels(labels: Labels) -> SlpFileInfo:
         try:
             md = labels.check_metadata()
             record_metadata = {
+                "points": dict(md.get("points", {})),
+                "pred_points": dict(md.get("pred_points", {})),
                 "frames": dict(md.get("frames", {})),
                 "instances": dict(md.get("instances", {})),
                 "bboxes": dict(md.get("bboxes", {})),
             }
         except TypeError:
-            record_metadata = {"frames": {}, "instances": {}, "bboxes": {}}
+            record_metadata = {
+                "points": {},
+                "pred_points": {},
+                "frames": {},
+                "instances": {},
+                "bboxes": {},
+            }
 
     legacy_points = (
         raw_legacy

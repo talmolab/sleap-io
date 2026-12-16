@@ -2256,12 +2256,16 @@ def test_lazy_store_copy_copies_metadata_columns(tmp_path):
     """`LazyDataStore.copy` copies the metadata columns."""
     labels = _labels_with_cross_frame_link()
     labels[0].instances[0].metadata["area"] = 2.5
+    labels[0].instances[0].point_metadata["p_vis"] = [0.9, 0.2]
+    labels[0].instances[1].point_metadata["tag"] = ["manual", None]
     labels[1].metadata["split"] = "val"
     path = tmp_path / "labels.slp"
-    labels.save(path)
+    labels.save(path, slp_version="v3")
     store = sio.load_slp(path, lazy=True)._lazy_store
     copied = store.copy()
     for original, copy in (
+        (store.point_metadata, copied.point_metadata),
+        (store.pred_point_metadata, copied.pred_point_metadata),
         (store.instance_metadata, copied.instance_metadata),
         (store.frame_metadata, copied.frame_metadata),
     ):
@@ -2269,7 +2273,14 @@ def test_lazy_store_copy_copies_metadata_columns(tmp_path):
         for key, (values, present) in original.items():
             np.testing.assert_array_equal(copy[key][0], values)
             assert copy[key][0] is not values
-            assert copy[key][1] is not present
-            assert np.array_equal(copy[key][1], present)
+            if present is not None:
+                assert copy[key][1] is not present
+                assert np.array_equal(copy[key][1], present)
+            else:
+                assert copy[key][1] is None
     assert dict(copied.materialize_frame(1).metadata) == {"split": "val"}
     assert dict(copied.materialize_frame(0).instances[0].metadata) == {"area": 2.5}
+    mat_pred = copied.materialize_frame(0).instances[0]
+    mat_user = copied.materialize_frame(0).instances[1]
+    assert mat_pred.point_metadata["p_vis"].tolist() == [0.9, 0.2]
+    assert mat_user.point_metadata["tag"].tolist() == ["manual", None]

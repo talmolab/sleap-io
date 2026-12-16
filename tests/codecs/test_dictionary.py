@@ -967,3 +967,27 @@ def test_to_dict_lazy_point_flags_and_metadata(tmp_path):
     # Compare as JSON, since NaN coordinates don't compare equal.
     assert json.dumps(d_lazy["labeled_frames"]) == json.dumps(d_eager["labeled_frames"])
     assert d_lazy["labeled_frames"][0]["metadata"]["image_id"] == 12
+
+
+def test_dict_codec_point_metadata_round_trip(tmp_path):
+    """Per-point metadata round-trips through to_dict/from_dict (eager and lazy)."""
+    labels = _flagged_labels()
+    inst = labels[0].instances[0]
+    n_nodes = len(inst.skeleton)
+    inst.point_metadata["p_vis"] = [0.9 if i == 0 else np.nan for i in range(n_nodes)]
+    inst.point_metadata["flag"] = [True if i == 0 else None for i in range(n_nodes)]
+    inst.point_metadata["tag"] = ["ok" if i == 0 else None for i in range(n_nodes)]
+
+    data = to_dict(labels)
+    # point_metadata itself emits strict JSON (NaNs converted to null).
+    pt_md_dict = data["labeled_frames"][0]["instances"][0]["point_metadata"]
+    json.dumps(pt_md_dict, allow_nan=False)
+    restored = from_dict(json.loads(json.dumps(data)))
+    assert restored[0].instances[0].point_metadata == inst.point_metadata
+
+    # Lazy fast path produces identical dict output.
+    path = tmp_path / "pt_meta.slp"
+    labels.save(str(path), slp_version="v3")
+    d_lazy = to_dict(load_slp(str(path), lazy=True))
+    d_eager = to_dict(load_slp(str(path), lazy=False))
+    assert json.dumps(d_lazy["labeled_frames"]) == json.dumps(d_eager["labeled_frames"])

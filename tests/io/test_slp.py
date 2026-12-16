@@ -12834,6 +12834,7 @@ def test_save_slp_warns_dropped_metadata(tmp_path):
     for set_metadata in (
         lambda lf: lf.metadata.update(image_id=1),
         lambda lf: lf.instances[0].metadata.update(ann_id=1),
+        lambda lf: lf.instances[0].point_metadata.update(vis_prob=[0.9]),
         lambda lf: lf.bboxes[0].metadata.update(area=1.0),
     ):
         labels, lf = make_labels()
@@ -16159,3 +16160,350 @@ def test_tiff_layout_stored_in_slp(tmp_path, stored):
     video.backend_metadata["format"] = "HWT"
     video.open()
     assert video.shape == (48, 5, 32, 1)
+
+
+def _labels_with_point_metadata() -> Labels:
+    """Labels exercising user and predicted per-point metadata of every kind."""
+    skel = Skeleton(["head", "thorax", "tail"])
+    video = Video("video.mp4", open_backend=False)
+    user0 = Instance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+        skeleton=skel,
+        point_metadata={
+            "in_crop": np.array([True, True, False]),
+            "source_id": np.array([10, 20, 30], dtype=np.int32),
+            "weight": [1, 2, None],  # mixed with float on user1 -> f8
+            "tag": ["a", None, "c"],
+            "all_missing": [None, None, None],
+            "all_nan": [np.nan, np.nan, np.nan],
+        },
+    )
+    user1 = Instance.from_numpy(
+        np.array([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]),
+        skeleton=skel,
+        point_metadata={
+            "in_crop": np.array([False, True, True]),
+            "weight": np.array([1.5, np.nan, 3.5], dtype=np.float32),
+            "only_second": [True, None, False],
+        },
+    )
+    pred0 = PredictedInstance.from_numpy(
+        np.array([[1.5, 2.5], [3.5, 4.5], [5.5, 6.5]]),
+        skeleton=skel,
+        point_scores=np.array([0.9, 0.8, 0.7]),
+        score=0.95,
+        point_metadata={
+            "p_visible": np.array([0.92, 0.14, 0.88], dtype=np.float32),
+            "in_crop": np.array([True, True, False]),
+            "rank": [1, 2, 3],
+            "note": ["clear", "occluded", "clear"],
+        },
+    )
+    pred1 = PredictedInstance.from_numpy(
+        np.array([[7.5, 8.5], [9.5, 10.5], [11.5, 12.5]]),
+        skeleton=skel,
+        point_scores=np.array([0.4, 0.5, 0.6]),
+        score=0.6,
+        point_metadata={
+            "p_visible": np.array([0.5, np.nan, 0.25]),
+            "in_crop": np.array([False, False, True]),
+        },
+    )
+    lf0 = LabeledFrame(video=video, frame_idx=0, instances=[user0, pred0])
+    lf1 = LabeledFrame(video=video, frame_idx=1, instances=[user1, pred1])
+    return Labels(videos=[video], skeletons=[skel], labeled_frames=[lf0, lf1])
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_point_metadata_round_trips(tmp_path, lazy):
+    """Per-point metadata of every kind survives in /points and /pred_points."""
+    labels = _labels_with_point_metadata()
+    path = tmp_path / "point_meta.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(labels, str(path), slp_version="v3")
+
+    with h5py.File(path, "r") as f:
+        pmd = f["points/metadata"]
+        # All-None and all-NaN keys are omitted.
+        assert sorted(pmd.keys()) == [
+            "in_crop",
+            "only_second",
+            "source_id",
+            "tag",
+            "weight",
+        ]
+        # Dense key omits `present`.
+        assert pmd["in_crop/values"].dtype == bool
+        assert "present" not in pmd["in_crop"]
+        assert_equal(pmd["in_crop/values"][()], [True, True, False, False, True, True])
+        # Sparse int across instances writes `present`.
+        assert pmd["source_id/values"].dtype == np.int64
+        assert_equal(pmd["source_id/values"][()], [10, 20, 30, 0, 0, 0])
+        assert_equal(
+            pmd["source_id/present"][()], [True, True, True, False, False, False]
+        )
+        # Mixed int + float widens to f8 with `present` marking None & NaN.
+        assert pmd["weight/values"].dtype == np.float64
+        assert_equal(pmd["weight/values"][()], [1.0, 2.0, np.nan, 1.5, np.nan, 3.5])
+        assert_equal(pmd["weight/present"][()], [True, True, False, True, False, True])
+        # Sparse string stores vlen UTF-8 with "" placeholders.
+        assert h5py.check_string_dtype(pmd["tag/values"].dtype) is not None
+        assert pmd["tag/values"].asstr()[()].tolist() == ["a", "", "c", "", "", ""]
+        assert_equal(pmd["tag/present"][()], [True, False, True, False, False, False])
+        # Sparse bool within second instance.
+        assert pmd["only_second/values"].dtype == bool
+        assert_equal(
+            pmd["only_second/present"][()], [False, False, False, True, False, True]
+        )
+
+        # Predicted points table is independent.
+        ppmd = f["pred_points/metadata"]
+        assert sorted(ppmd.keys()) == ["in_crop", "note", "p_visible", "rank"]
+        assert "present" not in ppmd["in_crop"]
+        assert ppmd["p_visible/values"].dtype == np.float64
+        assert_equal(
+            ppmd["p_visible/present"][()], [True, True, True, True, False, True]
+        )
+        assert ppmd["rank/values"].dtype == np.int64
+        assert_equal(ppmd["rank/present"][()], [True, True, True, False, False, False])
+
+    loaded = load_slp(str(path), lazy=lazy)
+    u0, p0 = loaded[0].instances
+    u1, p1 = loaded[1].instances
+
+    assert sorted(u0.point_metadata) == ["in_crop", "source_id", "tag", "weight"]
+    assert u0.point_metadata["in_crop"].dtype == bool
+    assert u0.point_metadata["in_crop"].tolist() == [True, True, False]
+    # All nodes of u0 are present for source_id, so u0 gets native int64!
+    assert u0.point_metadata["source_id"].dtype == np.int64
+    assert u0.point_metadata["source_id"].tolist() == [10, 20, 30]
+    assert u0.point_metadata["weight"].dtype == np.float64
+    assert_equal(u0.point_metadata["weight"], [1.0, 2.0, np.nan])
+    assert u0.point_metadata["tag"].tolist() == ["a", None, "c"]
+
+    assert sorted(u1.point_metadata) == ["in_crop", "only_second", "weight"]
+    assert u1.point_metadata["only_second"].dtype == object
+    assert u1.point_metadata["only_second"].tolist() == [True, None, False]
+    assert_equal(u1.point_metadata["weight"], [1.5, np.nan, 3.5])
+
+    assert sorted(p0.point_metadata) == ["in_crop", "note", "p_visible", "rank"]
+    assert p0.point_metadata["rank"].dtype == np.int64
+    assert p0.point_metadata["rank"].tolist() == [1, 2, 3]
+    assert p0.point_metadata["note"].tolist() == ["clear", "occluded", "clear"]
+    assert np.allclose(p0.point_metadata["p_visible"], [0.92, 0.14, 0.88], atol=1e-6)
+
+    assert sorted(p1.point_metadata) == ["in_crop", "p_visible"]
+    assert_equal(p1.point_metadata["p_visible"], [0.5, np.nan, 0.25])
+    assert p1.point_metadata["in_crop"].tolist() == [False, False, True]
+
+
+def test_point_metadata_survives_lazy_save(tmp_path):
+    """A lazy save carries /points/metadata and /pred_points/metadata unchanged."""
+    labels = _labels_with_point_metadata()
+    path = tmp_path / "labels.slp"
+    save_slp(labels, str(path), slp_version="v3")
+
+    lazy = load_slp(str(path), lazy=True)
+    out = tmp_path / "lazy.slp"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(lazy, str(out))
+    assert lazy.is_lazy
+
+    orig = load_slp(str(path))
+    reloaded = load_slp(str(out))
+    for lf_a, lf_b in zip(orig, reloaded):
+        for ia, ib in zip(lf_a.instances, lf_b.instances):
+            assert ia.point_metadata == ib.point_metadata
+
+    # Materialize + eager save produces identical point metadata too.
+    mat_out = tmp_path / "materialized.slp"
+    save_slp(lazy.materialize(), str(mat_out))
+    reloaded_mat = load_slp(str(mat_out))
+    for lf_a, lf_b in zip(orig, reloaded_mat):
+        for ia, ib in zip(lf_a.instances, lf_b.instances):
+            assert ia.point_metadata == ib.point_metadata
+
+
+@pytest.mark.parametrize("compression", [None, "gzip", "lzf"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_point_metadata_compression(tmp_path, compression, lazy):
+    """Point metadata respects compression (None, gzip, lzf) and round-trips."""
+    labels = _labels_with_point_metadata()
+    path = tmp_path / f"comp_{compression}.slp"
+    save_slp(labels, str(path), slp_version="v3", compression=compression)
+
+    with h5py.File(path, "r") as f:
+        assert f["points/metadata/in_crop/values"].compression == compression
+        assert f["points/metadata/weight/values"].compression == compression
+        assert f["points/metadata/weight/present"].compression == compression
+        assert f["points/metadata/tag/values"].compression == compression
+        assert f["pred_points/metadata/p_visible/values"].compression == compression
+        assert f["pred_points/metadata/p_visible/present"].compression == compression
+
+    loaded = load_slp(str(path), lazy=lazy)
+    assert loaded[0].instances[0].point_metadata["in_crop"].tolist() == [
+        True,
+        True,
+        False,
+    ]
+    assert loaded[0].instances[1].point_metadata["note"].tolist() == [
+        "clear",
+        "occluded",
+        "clear",
+    ]
+    assert_equal(
+        loaded[1].instances[1].point_metadata["p_visible"], [0.5, np.nan, 0.25]
+    )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_point_metadata_dropped_by_v2(tmp_path, lazy):
+    """slp_version='v2' drops point metadata with a warning."""
+    path = tmp_path / "v3.slp"
+    save_slp(_labels_with_point_metadata(), str(path), slp_version="v3")
+    out = tmp_path / "v2.slp"
+    with pytest.warns(UserWarning, match="legacy SLP layout"):
+        save_slp(load_slp(str(path), lazy=lazy), str(out), slp_version="v2")
+    loaded = load_slp(str(out))
+    assert all(not inst.point_metadata for inst in loaded.instances)
+
+
+def test_point_metadata_absent_keeps_no_metadata_subgroup(tmp_path):
+    """Non-metadata files write no metadata/ subgroup under /points or /pred_points."""
+    skel = Skeleton(["A", "B"])
+    video = Video("v.mp4", open_backend=False)
+    user = Instance.from_numpy(np.array([[1.0, 2.0], [3.0, 4.0]]), skeleton=skel)
+    pred = PredictedInstance.from_numpy(
+        np.array([[5.0, 6.0], [7.0, 8.0]]),
+        skeleton=skel,
+        point_scores=np.array([0.8, 0.9]),
+        score=0.9,
+    )
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=[user, pred])])
+    p1 = tmp_path / "plain1.slp"
+    p2 = tmp_path / "plain2.slp"
+    save_slp(labels, str(p1), slp_version="v3")
+    save_slp(labels, str(p2), slp_version="v3")
+
+    with h5py.File(p1, "r") as f:
+        assert "metadata" not in f["points"]
+        assert "metadata" not in f["pred_points"]
+    # Identical inputs produce identical v3 files (and no empty metadata subgroups).
+    assert p1.read_bytes() == p2.read_bytes()
+
+
+def test_point_metadata_rejects_mixed_kinds_before_writing(tmp_path):
+    """Mixing point metadata kinds across instances raises before touching the file."""
+    skel = Skeleton(["A", "B"])
+    video = Video("v.mp4", open_backend=False)
+    p0 = PredictedInstance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0]]),
+        skeleton=skel,
+        point_metadata={"k": [True, False]},
+    )
+    p1 = PredictedInstance.from_numpy(
+        np.array([[5.0, 6.0], [7.0, 8.0]]),
+        skeleton=skel,
+        point_metadata={"k": ["yes", "no"]},
+    )
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=[p0, p1])])
+    path = tmp_path / "out.slp"
+    path.write_bytes(b"untouched")
+    with pytest.raises(TypeError, match="across pred_points"):
+        save_slp(labels, str(path), slp_version="v3")
+    assert path.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_point_metadata_multi_skeleton_and_empty_tables(tmp_path, lazy):
+    """Multi-skeleton files and files with only one point table round-trip cleanly."""
+    skel2 = Skeleton(["a", "b"])
+    skel4 = Skeleton(["n0", "n1", "n2", "n3"])
+    skel0 = Skeleton([])
+    video = Video("v.mp4", open_backend=False)
+
+    i2 = Instance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0]]),
+        skeleton=skel2,
+        point_metadata={"p": [0.1, 0.2]},
+    )
+    i4 = Instance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+        skeleton=skel4,
+        point_metadata={"p": [0.3, np.nan, 0.5, 0.6], "tag": ["x", None, "y", "z"]},
+    )
+    i0 = Instance.empty(skel0)
+    # Only user instances -> /pred_points is empty (0 rows).
+    labels = Labels(
+        videos=[video],
+        skeletons=[skel2, skel4, skel0],
+        labeled_frames=[LabeledFrame(video=video, frame_idx=0, instances=[i2, i4, i0])],
+    )
+    path = tmp_path / "multi_skel.slp"
+    save_slp(labels, str(path), slp_version="v3")
+
+    with h5py.File(path, "r") as f:
+        assert len(f["points/metadata/p/values"]) == 6
+        assert "metadata" not in f["pred_points"]
+
+    loaded = load_slp(str(path), lazy=lazy)
+    li2, li4, li0 = loaded[0].instances
+    assert li2.point_metadata == i2.point_metadata
+    assert li4.point_metadata == i4.point_metadata
+    assert li0.point_metadata == {}
+    assert li0.point_metadata.n_points == 0
+
+    # Empty labels (0 frames, 0 points, 0 pred_points) saves and loads cleanly.
+    empty_path = tmp_path / "empty.slp"
+    save_slp(
+        Labels(videos=[video], skeletons=[skel2]), str(empty_path), slp_version="v3"
+    )
+    with h5py.File(empty_path, "r") as f:
+        assert "metadata" not in f["points"]
+        assert "metadata" not in f["pred_points"]
+    assert len(load_slp(str(empty_path), lazy=lazy)) == 0
+
+
+def test_point_metadata_reader_resilience_and_unknown_columns(tmp_path):
+    """Fixed strings, unknown members, bad lengths, extra cols and read_instances."""
+    path = tmp_path / "labels.slp"
+    save_slp(_labels_with_point_metadata(), str(path), slp_version="v3")
+
+    # Unknown dataset column in /points coexists with /points/metadata/.
+    with h5py.File(path, "r+") as f:
+        n_pts = len(f["points/x"])
+        f["points"].create_dataset("future_col", data=np.arange(n_pts, dtype="i8"))
+        # Fixed-length string dataset in metadata/ reads cleanly.
+        col = f["points/metadata/tag"]
+        del col["values"]
+        col.create_dataset("values", data=np.array([b"a", b"", b"c", b"", b"", b""]))
+        # Unknown member inside /points/metadata/ is ignored.
+        f["points/metadata"].create_dataset("ignored_ds", data=[1, 2])
+        f["points/metadata"].create_group("ignored_empty")
+
+    for lazy in (False, True):
+        loaded = load_slp(str(path), lazy=lazy)
+        assert loaded[0].instances[0].point_metadata["tag"].tolist() == ["a", None, "c"]
+        resaved = tmp_path / f"resaved_{lazy}.slp"
+        save_slp(loaded, str(resaved), slp_version="v3")
+        with h5py.File(resaved, "r") as f:
+            assert "future_col" in f["points"]
+            assert "tag" in f["points/metadata"]
+
+    # Standalone read_instances also populates point_metadata.
+    skeletons = read_skeletons(str(path))
+    tracks = read_tracks(str(path))
+    pts = read_points(str(path))
+    pred_pts = read_pred_points(str(path))
+    insts = read_instances(str(path), skeletons, tracks, pts, pred_pts, format_id=3.0)
+    assert insts[0].point_metadata["tag"].tolist() == ["a", None, "c"]
+    assert insts[1].point_metadata["rank"].tolist() == [1, 2, 3]
+
+    # Wrong length in /points/metadata/ raises ValueError.
+    with h5py.File(path, "r+") as f:
+        del f["points/metadata/in_crop/values"]
+        f["points/metadata/in_crop"].create_dataset("values", data=np.array([True]))
+    with pytest.raises(ValueError, match=r"/points/metadata/in_crop doesn't have"):
+        load_slp(str(path))

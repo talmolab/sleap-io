@@ -183,7 +183,11 @@ from sleap_io.model.preview import (
     PreviewFrame,
     preview_version_status,
 )
-from sleap_io.model.record_metadata import metadata_column_kinds
+from sleap_io.model.record_metadata import (
+    PointMetadata,
+    metadata_column_kinds,
+    point_metadata_column_kinds,
+)
 from sleap_io.model.roi import ROI, PredictedROI, UserROI
 from sleap_io.model.skeleton import Skeleton
 from sleap_io.model.suggestions import SuggestionFrame
@@ -424,8 +428,8 @@ def _v3_content(labels: Labels) -> list[str]:
 
     Five things need format 3.0: points marked as not labeled, occluded estimates
     (hidden points with coordinates, see `_count_occluded_points`), metadata on
-    instances, frames or bounding boxes, unknown table columns kept from a file
-    written by a newer sleap-io, and skeletons too large for the 2.x
+    points, instances, frames or bounding boxes, unknown table columns kept from
+    a file written by a newer sleap-io, and skeletons too large for the 2.x
     `metadata/json` attribute (see `_legacy_skeletons_size`).
 
     Args:
@@ -446,7 +450,9 @@ def _v3_content(labels: Labels) -> list[str]:
             store._undistributed_bboxes
         )
         has_metadata = bool(
-            store.instance_metadata
+            store.point_metadata
+            or store.pred_point_metadata
+            or store.instance_metadata
             or store.frame_metadata
             or any(b.metadata for b in bboxes)
         )
@@ -484,7 +490,7 @@ def _v3_content(labels: Labels) -> list[str]:
             f"{n_occluded} occluded point(s) (hidden, with estimated coordinates)"
         )
     if has_metadata:
-        reasons.append("metadata on instances, frames or bounding boxes")
+        reasons.append("metadata on points, instances, frames or bounding boxes")
     if unknown:
         reasons.append(
             "unknown columns kept from a newer file (" + ", ".join(unknown) + ")"
@@ -554,9 +560,10 @@ def resolve_slp_version(
        points marked as not labeled, occluded estimates (hidden points with
        coordinates, except in labels loaded from a file older than 3.0 with
        `clean_legacy_points=False`, whose hidden coordinates are stale positions),
-       metadata on instances, frames or bounding boxes, unknown table columns
-       kept from a newer file, or skeletons too large for the 2.x `metadata/json`
-       attribute. This warns once (`SlpLayoutWarning`), naming the content.
+       metadata on points, instances, frames or bounding boxes, unknown table
+       columns kept from a newer file, or skeletons too large for the 2.x
+       `metadata/json` attribute. This warns once (`SlpLayoutWarning`), naming
+       the content.
     4. The 2.x layout otherwise, which sleap-io < 0.10 and SLEAP can open.
 
     Several files written together (for example the splits of a dataset) are
@@ -6000,8 +6007,8 @@ def _read_metadata_columns(
     """Read the per-record metadata columns of a 3.0 table.
 
     Args:
-        node: The table (`/instances`, `/frames` or `/bboxes`). Compound datasets
-            (2.x) have no metadata.
+        node: The table (`/points`, `/pred_points`, `/instances`, `/frames` or
+            `/bboxes`). Compound datasets (2.x) have no metadata.
         table: The table name, for messages.
         n: The number of records in the table.
 
@@ -6105,6 +6112,131 @@ def _metadata_columns(
     }
 
 
+def _point_metadata_slice(
+    columns: dict[str, tuple[np.ndarray, np.ndarray | None]],
+    start: int,
+    end: int,
+) -> PointMetadata | None:
+    """Slice point metadata columns for one instance's point range `[start, end)`.
+
+    Args:
+        columns: Metadata columns of `/points` or `/pred_points` (see
+            `_read_metadata_columns`).
+        start: Start row index (inclusive).
+        end: End row index (exclusive).
+
+    Returns:
+        A `PointMetadata` bound to `end - start` nodes, or `None` if `columns` is
+        empty or no key has any present value in `[start, end)`.
+    """
+    n = end - start
+    if not columns or n == 0:
+        return None
+    items: dict[str, np.ndarray] = {}
+    for key, (values, present) in columns.items():
+        pres = None if present is None else present[start:end]
+        if pres is not None and not pres.any():
+            continue
+        vals_slice = values[start:end]
+        kind_char = values.dtype.kind
+        if kind_char == "f":
+            if pres is None:
+                arr = np.asarray(vals_slice, dtype=np.float64).copy()
+            else:
+                arr = np.where(pres, np.asarray(vals_slice, dtype=np.float64), np.nan)
+            if np.isnan(arr).all():
+                continue
+            items[key] = arr
+        elif pres is None or pres.all():
+            if kind_char == "b":
+                items[key] = np.asarray(vals_slice, dtype=bool).copy()
+            elif kind_char == "i":
+                items[key] = np.asarray(vals_slice, dtype=np.int64).copy()
+            elif kind_char == "u":
+                if (
+                    vals_slice.dtype == np.uint64
+                    and int(vals_slice.max()) > np.iinfo(np.int64).max
+                ):
+                    out = np.empty(n, dtype=object)
+                    out[:] = vals_slice.tolist()
+                    items[key] = out
+                else:
+                    items[key] = np.asarray(vals_slice, dtype=np.int64).copy()
+            else:
+                out = np.empty(n, dtype=object)
+                out[:] = vals_slice.tolist()
+                items[key] = out
+        else:
+            out = np.empty(n, dtype=object)
+            out[:] = [
+                v if p else None for v, p in zip(vals_slice.tolist(), pres.tolist())
+            ]
+            items[key] = out
+    if not items:
+        return None
+    return PointMetadata._from_validated(items, n_points=n)
+
+
+def _point_metadata_columns(
+    instances: list[Instance | PredictedInstance], kinds: dict[str, str]
+) -> dict[str, tuple[np.ndarray, np.ndarray | None]]:
+    """Build metadata columns from instances' `point_metadata` mappings.
+
+    Args:
+        instances: Instances owning the point table rows, in order (user
+            instances for `/points`, predicted instances for `/pred_points`).
+        kinds: The kind of each key (see `point_metadata_column_kinds`).
+
+    Returns:
+        Metadata columns (see `_read_metadata_columns`). Points lacking a key (or
+        holding `None`/`NaN`) get a placeholder value (`False`, `0`, `NaN` or `""`).
+    """
+    if not kinds:
+        return {}
+    n = sum(len(inst.points) for inst in instances)
+    columns = {
+        key: (
+            np.full(n, _METADATA_PLACEHOLDERS[kind], dtype=_METADATA_DTYPES[kind]),
+            np.zeros(n, dtype=bool),
+        )
+        for key, kind in kinds.items()
+    }
+    offset = 0
+    for inst in instances:
+        n_pts = len(inst.points)
+        end = offset + n_pts
+        if n_pts:
+            for key, arr in inst.point_metadata.items():
+                if key not in columns:
+                    continue
+                values, present = columns[key]
+                kind_char = arr.dtype.kind
+                if kind_char == "f":
+                    values[offset:end] = arr
+                    present[offset:end] = ~np.isnan(arr)
+                elif kind_char in ("b", "i", "u"):
+                    values[offset:end] = arr
+                    present[offset:end] = True
+                else:
+                    lst = arr.tolist()
+                    if kinds[key] == "str" and None not in lst:
+                        values[offset:end] = lst
+                        present[offset:end] = True
+                    else:
+                        for i, val in enumerate(lst):
+                            if val is None or (
+                                isinstance(val, float) and np.isnan(val)
+                            ):
+                                continue
+                            values[offset + i] = val
+                            present[offset + i] = True
+        offset = end
+    return {
+        key: (values, None if present.all() else present)
+        for key, (values, present) in columns.items()
+    }
+
+
 def _write_metadata_columns(
     grp: h5py.Group,
     columns: dict[str, tuple[np.ndarray, np.ndarray | None]],
@@ -6114,7 +6246,8 @@ def _write_metadata_columns(
     """Write metadata columns into a table's `metadata/` group.
 
     Args:
-        grp: The table group (`/instances`, `/frames` or `/bboxes`).
+        grp: The table group (`/points`, `/pred_points`, `/instances`, `/frames`
+            or `/bboxes`).
         columns: Metadata columns (see `_read_metadata_columns`). Nothing is written
             if empty.
         compression: `None`, `"gzip"` or `"lzf"` (see `_write_columns`).
@@ -6148,6 +6281,8 @@ class _PoseTables(NamedTuple):
             row numbers, or `None`.
         instance_metadata: Metadata columns of `/instances`.
         frame_metadata: Metadata columns of `/frames`.
+        point_metadata: Metadata columns of `/points`.
+        pred_point_metadata: Metadata columns of `/pred_points`.
     """
 
     points: np.ndarray
@@ -6157,6 +6292,8 @@ class _PoseTables(NamedTuple):
     instance_id_map: dict[int, int] | None
     instance_metadata: dict
     frame_metadata: dict
+    point_metadata: dict
+    pred_point_metadata: dict
 
 
 def _read_pose_tables(
@@ -6247,6 +6384,10 @@ def _read_pose_tables(
             f["instances"], "instances", len(instances)
         ),
         frame_metadata=_read_metadata_columns(f["frames"], "frames", len(frames)),
+        point_metadata=_read_metadata_columns(f["points"], "points", len(points)),
+        pred_point_metadata=_read_metadata_columns(
+            f["pred_points"], "pred_points", len(pred_points)
+        ),
     )
 
 
@@ -6296,6 +6437,8 @@ def _instances_from_rows(
     pred_points: np.ndarray,
     metadata: dict,
     *,
+    point_metadata: dict | None = None,
+    pred_point_metadata: dict | None = None,
     point_owners: list | None = None,
 ) -> list[Instance | PredictedInstance | None]:
     """Build instances from raw instance records.
@@ -6307,6 +6450,8 @@ def _instances_from_rows(
         points: Raw user point records.
         pred_points: Raw predicted point records.
         metadata: The table's metadata columns (see `_read_metadata_columns`).
+        point_metadata: Metadata columns of `/points`, or `None`.
+        pred_point_metadata: Metadata columns of `/pred_points`, or `None`.
         point_owners: If given, a list that each instance is appended to as a
             `(point_id_start, point_id_end, instance)` tuple (see `_column_carry`).
 
@@ -6348,14 +6493,25 @@ def _instances_from_rows(
         start, end = starts[row], ends[row]
         md = records[row] if records is not None else None
         if types[row] == InstanceType.USER:
+            pt_md = (
+                _point_metadata_slice(point_metadata, start, end)
+                if point_metadata
+                else None
+            )
             inst = Instance(
                 _points_from_hdf5_data(points[start:end], skeleton, is_predicted=False),
                 skeleton=skeleton,
                 track=track,
                 tracking_score=tracking_score,
                 metadata=md,
+                point_metadata=pt_md,
             )
         elif types[row] == InstanceType.PREDICTED:
+            pt_md = (
+                _point_metadata_slice(pred_point_metadata, start, end)
+                if pred_point_metadata
+                else None
+            )
             inst = PredictedInstance(
                 _points_from_hdf5_data(
                     pred_points[start:end], skeleton, is_predicted=True
@@ -6365,6 +6521,7 @@ def _instances_from_rows(
                 score=scores[row],
                 tracking_score=tracking_score,
                 metadata=md,
+                point_metadata=pt_md,
             )
         else:
             continue
@@ -6421,8 +6578,25 @@ def read_instances(
         columns, is_legacy = _read_columns(f["instances"])
         rows, _ = _normalize_instances(columns, is_legacy=is_legacy)
         metadata = _read_metadata_columns(f["instances"], "instances", len(rows))
+        point_metadata = (
+            _read_metadata_columns(f["points"], "points", len(points))
+            if "points" in f
+            else {}
+        )
+        pred_point_metadata = (
+            _read_metadata_columns(f["pred_points"], "pred_points", len(pred_points))
+            if "pred_points" in f
+            else {}
+        )
     instances = _instances_from_rows(
-        rows, skeletons, tracks, points, pred_points, metadata
+        rows,
+        skeletons,
+        tracks,
+        points,
+        pred_points,
+        metadata,
+        point_metadata=point_metadata,
+        pred_point_metadata=pred_point_metadata,
     )
     return [inst for inst in instances if inst is not None]
 
@@ -6507,13 +6681,13 @@ def _warn_occluded_points(labels: Labels) -> None:
 
 
 def _check_dropped_metadata(labels: Labels, *, legacy_format: bool) -> None:
-    """Check record metadata kinds, then warn about metadata the layout drops.
+    """Check record and point metadata kinds, then warn if the layout drops them.
 
     Args:
         labels: The labels about to be written.
         legacy_format: If `True`, the 2.x layout is written, which stores no
             metadata, so a warning is raised if there is any. Otherwise (SLP 3.0)
-            instance, frame and bounding box metadata is stored.
+            point, instance, frame and bounding box metadata is stored.
 
     Raises:
         TypeError: If a metadata key mixes kinds across a table's records (see
@@ -6522,8 +6696,8 @@ def _check_dropped_metadata(labels: Labels, *, legacy_format: bool) -> None:
     kinds = labels.check_metadata()
     if legacy_format and any(kinds.values()):
         warnings.warn(
-            "Instance, frame and bounding box metadata can't be stored in the legacy "
-            "SLP layout and was not saved.",
+            "Point, instance, frame and bounding box metadata can't be stored in the "
+            "legacy SLP layout and was not saved.",
             stacklevel=3,
         )
 
@@ -6612,6 +6786,8 @@ def _write_point_tables(
     points: np.ndarray,
     pred_points: np.ndarray,
     *,
+    point_metadata: dict | None = None,
+    pred_point_metadata: dict | None = None,
     legacy_format: bool = False,
     compression: str | None = None,
 ) -> None:
@@ -6621,13 +6797,17 @@ def _write_point_tables(
         f: The open file to write into.
         points: Raw user point records (see `RAW_POINT_DTYPE`).
         pred_points: Raw predicted point records (see `RAW_PRED_POINT_DTYPE`).
+        point_metadata: Metadata columns of `/points` (see
+            `_read_metadata_columns`), or `None`.
+        pred_point_metadata: Metadata columns of `/pred_points`, or `None`.
         legacy_format: If `True`, write 2.x compound datasets (see
-            `_legacy_point_rows`); otherwise groups of columns.
+            `_legacy_point_rows`); otherwise groups of columns with optional
+            `metadata/` subgroups.
         compression: `None`, `"gzip"` or `"lzf"`.
     """
-    for name, rows, is_predicted in (
-        ("points", points, False),
-        ("pred_points", pred_points, True),
+    for name, rows, is_predicted, metadata in (
+        ("points", points, False, point_metadata or {}),
+        ("pred_points", pred_points, True, pred_point_metadata or {}),
     ):
         if legacy_format:
             legacy = _legacy_point_rows(rows, is_predicted=is_predicted)
@@ -6635,7 +6815,8 @@ def _write_point_tables(
                 name, data=legacy, **_compression_kwargs(compression, legacy.shape)
             )
         else:
-            _write_columns(f, name, rows, compression=compression)
+            grp = _write_columns(f, name, rows, compression=compression)
+            _write_metadata_columns(grp, metadata, compression=compression)
 
 
 class _ColumnCarry:
@@ -6891,6 +7072,8 @@ def _write_pose_tables(
     videos: list[Video],
     instance_metadata: dict,
     frame_metadata: dict,
+    point_metadata: dict | None = None,
+    pred_point_metadata: dict | None = None,
     legacy_format: bool = False,
     compression: str | None = None,
 ) -> None:
@@ -6908,6 +7091,8 @@ def _write_pose_tables(
         instance_metadata: Metadata columns of the instances (see
             `_read_metadata_columns`).
         frame_metadata: Metadata columns of the frames.
+        point_metadata: Metadata columns of `/points`, or `None`.
+        pred_point_metadata: Metadata columns of `/pred_points`, or `None`.
         legacy_format: If `True`, write 2.x compound datasets, with the video
             ids in `/frames` numbered so that 2.x readers put each frame on its
             own video (see `_legacy_frame_video_ids`) and negative frames in
@@ -6916,7 +7101,13 @@ def _write_pose_tables(
         compression: `None`, `"gzip"` or `"lzf"`.
     """
     _write_point_tables(
-        f, points, pred_points, legacy_format=legacy_format, compression=compression
+        f,
+        points,
+        pred_points,
+        point_metadata=point_metadata,
+        pred_point_metadata=pred_point_metadata,
+        legacy_format=legacy_format,
+        compression=compression,
     )
     if legacy_format:
         legacy_instances = _legacy_table_rows(instances, LEGACY_INSTANCE_DTYPE)
@@ -7627,6 +7818,7 @@ def write_lfs(
 
     carry = getattr(labels, "_carried_columns", None)
     instance_metadata, frame_metadata = {}, {}
+    point_metadata, pred_point_metadata = {}, {}
     if legacy_format:
         _warn_dropped_carry(carry)
     else:
@@ -7636,6 +7828,12 @@ def write_lfs(
         )
         instances = _with_carried_columns(instances, carry, "instances", all_instances)
         frames = _with_carried_columns(frames, carry, "frames", lfs)
+        point_metadata = _point_metadata_columns(
+            user_points, point_metadata_column_kinds(user_points, "points")
+        )
+        pred_point_metadata = _point_metadata_columns(
+            pred_points, point_metadata_column_kinds(pred_points, "pred_points")
+        )
         instance_metadata = _metadata_columns(
             all_instances, metadata_column_kinds(all_instances, "instances")
         )
@@ -7651,6 +7849,8 @@ def write_lfs(
             videos=labels.videos,
             instance_metadata=instance_metadata,
             frame_metadata=frame_metadata,
+            point_metadata=point_metadata,
+            pred_point_metadata=pred_point_metadata,
             legacy_format=legacy_format,
             compression=compression,
         )
@@ -9221,6 +9421,8 @@ def _read_labels_lazy_from_open_file(
         points_data=tables.points,
         instance_metadata=tables.instance_metadata,
         frame_metadata=tables.frame_metadata,
+        point_metadata=tables.point_metadata,
+        pred_point_metadata=tables.pred_point_metadata,
         videos=videos,
         skeletons=skeletons,
         tracks=tracks,
@@ -11983,6 +12185,8 @@ def _read_labels_from_open_file(
         tables.points,
         tables.pred_points,
         tables.instance_metadata,
+        point_metadata=tables.point_metadata,
+        pred_point_metadata=tables.pred_point_metadata,
         point_owners=point_owners,
     )
     suggestions = read_suggestions(labels_path, videos, _hdf5_file=f)
@@ -13591,13 +13795,15 @@ def _write_labels_lazy(
         )
         _warn_dropped_carry(lazy_store.annotation_carry)
         if (
-            lazy_store.instance_metadata
+            lazy_store.point_metadata
+            or lazy_store.pred_point_metadata
+            or lazy_store.instance_metadata
             or lazy_store.frame_metadata
             or any(b.metadata for b in lazy_bboxes)
         ):
             warnings.warn(
-                "Instance, frame and bounding box metadata can't be stored in the "
-                "legacy SLP layout and was not saved.",
+                "Point, instance, frame and bounding box metadata can't be stored in "
+                "the legacy SLP layout and was not saved.",
                 stacklevel=3,
             )
     else:
@@ -13850,6 +14056,8 @@ def _write_lazy_tables(
             videos=labels.videos,
             instance_metadata=lazy_store.instance_metadata,
             frame_metadata=lazy_store.frame_metadata,
+            point_metadata=lazy_store.point_metadata,
+            pred_point_metadata=lazy_store.pred_point_metadata,
             legacy_format=legacy_format,
             compression=compression,
         )
@@ -14056,8 +14264,8 @@ def write_labels(
             2.x layout that sleap-io < 0.10 and SLEAP can open, unless the labels
             were loaded from a format 3.0 file or hold content only format 3.0 can
             store (points marked as not labeled, occluded estimates, metadata on
-            instances, frames or bounding boxes, unknown columns kept from a newer
-            file); see `resolve_slp_version`. `"v2"` always writes the 2.x layout
+            points, instances, frames or bounding boxes, unknown columns kept from a
+            newer file); see `resolve_slp_version`. `"v2"` always writes the 2.x layout
             (compound
             `/points`, `/pred_points`, `/instances` and `/frames` datasets,
             `/negative_frames`, compound ROI, mask, label image, link and session
@@ -14084,13 +14292,14 @@ def write_labels(
         their frames from it are pointed at the new file's contents, since the
         new file may store other frames, or the same frames in other places.
 
-        In format 3.0, instance, frame and bounding box `metadata` is stored as
-        columns of `/instances`, `/frames` and `/bboxes` (lazy labels write the
-        instance and frame columns they were loaded with). The 2.x layout stores
-        no metadata, so `slp_version="auto"` writes format 3.0 when there is any,
-        and `slp_version="v2"` drops it with a warning. Metadata kinds are checked first
-        (`Labels.check_metadata`) for eager labels, so a key that mixes kinds
-        across records raises a `TypeError` before anything is written.
+        In format 3.0, point, instance, frame and bounding box metadata is stored as
+        columns of `/points`, `/pred_points`, `/instances`, `/frames` and `/bboxes`
+        (lazy labels write the point, instance and frame columns they were loaded
+        with). The 2.x layout stores no metadata, so `slp_version="auto"` writes
+        format 3.0 when there is any, and `slp_version="v2"` drops it with a
+        warning. Metadata kinds are checked first (`Labels.check_metadata`) for
+        eager labels, so a key that mixes kinds across records raises a `TypeError`
+        before anything is written.
 
         Unknown table columns read from a file written by a newer sleap-io are
         carried through the save as long as their table's rows are in their loaded

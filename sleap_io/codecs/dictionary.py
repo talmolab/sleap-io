@@ -212,6 +212,14 @@ def to_dict(
 
                 if instance.metadata:
                     instance_dict["metadata"] = dict(instance.metadata)
+                if instance.point_metadata:
+                    instance_dict["point_metadata"] = {
+                        k: [
+                            None if (isinstance(v, float) and math.isnan(v)) else v
+                            for v in arr.tolist()
+                        ]
+                        for k, arr in instance.point_metadata.items()
+                    }
 
                 instances_list.append(instance_dict)
 
@@ -273,7 +281,11 @@ def _build_labeled_frames_lazy(
     Returns:
         List of frame dictionaries in to_dict() format.
     """
-    from sleap_io.io.slp import InstanceType, _metadata_record
+    from sleap_io.io.slp import (
+        InstanceType,
+        _metadata_record,
+        _point_metadata_slice,
+    )
 
     labeled_frames_list = []
 
@@ -350,6 +362,20 @@ def _build_labeled_frames_lazy(
             metadata = _metadata_record(store.instance_metadata, inst_idx)
             if metadata:
                 instance_dict["metadata"] = metadata
+
+            pt_md_cols = (
+                store.pred_point_metadata if is_predicted else store.point_metadata
+            )
+            if pt_md_cols:
+                pt_md = _point_metadata_slice(pt_md_cols, point_start, point_end)
+                if pt_md:
+                    instance_dict["point_metadata"] = {
+                        k: [
+                            None if (isinstance(v, float) and math.isnan(v)) else v
+                            for v in arr.tolist()
+                        ]
+                        for k, arr in pt_md.items()
+                    }
 
             instances_list.append(instance_dict)
 
@@ -545,6 +571,8 @@ def from_dict(data: dict[str, Any]) -> Labels:
                     labeled=points_data[:, 4],
                 )
             instance.metadata = inst_dict.get("metadata", {})
+            if "point_metadata" in inst_dict:
+                instance.point_metadata = inst_dict["point_metadata"]
 
             instances.append(instance)
 

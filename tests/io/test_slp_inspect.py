@@ -411,6 +411,7 @@ def test_inspect_all_point_states_and_record_metadata(tmp_path):
     inst.points["verified"] = [True, True, False, False]
     inst.metadata["area"] = 123.5
     inst.metadata["ann_id"] = 7
+    inst.point_metadata["p_vis"] = [0.9, 0.2, np.nan, np.nan]
 
     bbox = UserBoundingBox(x1=0, y1=0, x2=10, y2=10, metadata={"tag": "roi1"})
     lf = LabeledFrame(
@@ -436,13 +437,15 @@ def test_inspect_all_point_states_and_record_metadata(tmp_path):
         "total": 4,
     }
     assert info.record_metadata == {
+        "points": {"p_vis": "float"},
+        "pred_points": {},
         "frames": {"split": "str", "reviewed": "bool"},
         "instances": {"area": "float", "ann_id": "int"},
         "bboxes": {"tag": "str"},
     }
     assert info.v3_reasons == [
         "1 point(s) marked as not labeled",
-        "metadata on instances, frames or bounding boxes",
+        "metadata on points, instances, frames or bounding boxes",
     ]
     assert info.resave_layout == "v3"
     assert info.unknown_columns == {}
@@ -999,6 +1002,8 @@ def test_inspect_remote_url_lazy_unknown_columns_and_metadata(tmp_path):
     assert info is not None
     assert info.unknown_columns == {"/points": ["extra_col"]}
     assert info.record_metadata == {
+        "points": {},
+        "pred_points": {},
         "frames": {"batch": "int"},
         "instances": {"score_v2": "float"},
         "bboxes": {"kind": "str"},

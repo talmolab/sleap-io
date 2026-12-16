@@ -10002,13 +10002,21 @@ def test_merge_copies_new_frame_metadata():
 
 
 def _metadata_labels():
-    """Labels with two frames, each with an instance and a bounding box."""
-    skeleton = Skeleton(["A"])
+    """Labels with two frames, each with user/pred instances and a bounding box."""
+    skeleton = Skeleton(["A", "B"])
     video = Video("test.mp4")
     lfs = []
     for frame_idx in range(2):
-        inst = Instance.from_numpy(np.array([[1.0, 2.0]]), skeleton=skeleton)
-        lf = LabeledFrame(video=video, frame_idx=frame_idx, instances=[inst])
+        inst = Instance.from_numpy(
+            np.array([[1.0, 2.0], [3.0, 4.0]]), skeleton=skeleton
+        )
+        pred = PredictedInstance.from_numpy(
+            np.array([[5.0, 6.0], [7.0, 8.0]]),
+            skeleton=skeleton,
+            point_scores=np.array([0.8, 0.9]),
+            score=0.85,
+        )
+        lf = LabeledFrame(video=video, frame_idx=frame_idx, instances=[inst, pred])
         lf.bboxes.append(UserBoundingBox(x1=0, y1=0, x2=1, y2=1))
         lfs.append(lf)
     return Labels(videos=[video], skeletons=[skeleton], labeled_frames=lfs)
@@ -10017,33 +10025,138 @@ def _metadata_labels():
 def test_labels_check_metadata_kinds():
     """`check_metadata` reports one kind per key for each table."""
     labels = _metadata_labels()
-    assert labels.check_metadata() == {"instances": {}, "frames": {}, "bboxes": {}}
+    assert labels.check_metadata() == {
+        "points": {},
+        "pred_points": {},
+        "instances": {},
+        "frames": {},
+        "bboxes": {},
+    }
 
     lf0, lf1 = labels.labeled_frames
     lf0.instances[0].metadata.update(ann_id=1, area=2)
     lf1.instances[0].metadata.update(ann_id=2, area=2.5, note=None)
+    lf0.instances[0].point_metadata["qc"] = [True, False]
+    lf0.instances[0].point_metadata["w"] = [1, 2]
+    lf1.instances[0].point_metadata["w"] = [1.5, np.nan]
+    # Same key name in /pred_points can have its own independent kind.
+    lf0.instances[1].point_metadata["qc"] = [0.9, 0.1]
+    lf1.instances[1].point_metadata["tag"] = ["ok", None]
     lf0.metadata["file"] = "a.png"
     lf1.bboxes[0].metadata["iscrowd"] = False
     assert labels.check_metadata() == {
+        "points": {"qc": "bool", "w": "float"},
+        "pred_points": {"qc": "float", "tag": "str"},
         "instances": {"ann_id": "int", "area": "float"},
         "frames": {"file": "str"},
         "bboxes": {"iscrowd": "bool"},
     }
 
 
-@pytest.mark.parametrize("table", ["instances", "frames", "bboxes"])
+@pytest.mark.parametrize(
+    "table", ["points", "pred_points", "instances", "frames", "bboxes"]
+)
 def test_labels_check_metadata_rejects_mixes(table):
     """A key that mixes kinds across a table's records raises."""
     labels = _metadata_labels()
     for lf, value in zip(labels.labeled_frames, [True, "yes"]):
-        record = {
-            "instances": lf.instances[0],
-            "frames": lf,
-            "bboxes": lf.bboxes[0],
-        }[table]
-        record.metadata["flag"] = value
+        if table == "points":
+            lf.instances[0].point_metadata["flag"] = [value, None]
+        elif table == "pred_points":
+            lf.instances[1].point_metadata["flag"] = [value, None]
+        else:
+            record = {
+                "instances": lf.instances[0],
+                "frames": lf,
+                "bboxes": lf.bboxes[0],
+            }[table]
+            record.metadata["flag"] = value
     with pytest.raises(TypeError, match=f"across {table}"):
         labels.check_metadata()
+
+
+def test_labels_point_metadata_copy_extract_reorder_replace_merge():
+    """Point metadata survives copy, extract, reorder, replace and merge."""
+    skel = Skeleton(["A", "B", "C"])
+    video = Video("test.mp4")
+    inst0 = Instance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+        skeleton=skel,
+        point_metadata={"p": [0.1, 0.2, 0.3], "vis": [True, False, True]},
+    )
+    pred0 = PredictedInstance.from_numpy(
+        np.array([[1.5, 2.5], [3.5, 4.5], [5.5, 6.5]]),
+        skeleton=skel,
+        point_scores=np.array([0.5, 0.6, 0.7]),
+        score=0.9,
+        point_metadata={"prob": [0.9, np.nan, 0.4]},
+    )
+    lf0 = LabeledFrame(video=video, frame_idx=0, instances=[inst0, pred0])
+    lf1 = LabeledFrame(
+        video=video,
+        frame_idx=1,
+        instances=[
+            Instance.from_numpy(
+                np.array([[2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]),
+                skeleton=skel,
+                point_metadata={"p": [0.4, 0.5, 0.6]},
+            )
+        ],
+    )
+    labels = Labels(videos=[video], skeletons=[skel], labeled_frames=[lf0, lf1])
+
+    # copy() makes independent point_metadata arrays.
+    copied = labels.copy()
+    assert copied[0].instances[0].point_metadata == inst0.point_metadata
+    copied[0].instances[0].point_metadata["p"][0] = 99.0
+    assert inst0.point_metadata["p"][0] == 0.1
+
+    # extract() preserves point_metadata cleanly.
+    extracted = labels.extract([0], copy=True)
+    assert extracted[0].instances[0].point_metadata == inst0.point_metadata
+    assert extracted[0].instances[1].point_metadata == pred0.point_metadata
+
+    # reorder_nodes() permutes point_metadata alongside points.
+    reordered = labels.copy()
+    reordered.reorder_nodes(["C", "A", "B"])
+    assert reordered[0].instances[0].point_metadata["p"].tolist() == [0.3, 0.1, 0.2]
+    assert reordered[0].instances[0].point_metadata["vis"].tolist() == [
+        True,
+        True,
+        False,
+    ]
+    assert np.isnan(reordered[0].instances[1].point_metadata["prob"][2])
+
+    # merge() into a skeleton with a different node order + extra node remaps metadata.
+    dst_skel = Skeleton(["B", "A", "D"])
+    dst_labels = Labels(videos=[Video("test.mp4")], skeletons=[dst_skel])
+    dst_labels.merge(
+        labels,
+        skeleton=SkeletonMatcher(method=SkeletonMatchMethod.OVERLAP, min_overlap=0.5),
+    )
+    merged_user, merged_pred = dst_labels[0].instances
+    assert merged_user.skeleton is dst_skel
+    assert merged_user.point_metadata["p"][:2].tolist() == [0.2, 0.1]
+    assert np.isnan(merged_user.point_metadata["p"][2])
+    assert merged_user.point_metadata["vis"].tolist() == [False, True, None]
+    assert np.isnan(merged_pred.point_metadata["prob"][0])
+    assert merged_pred.point_metadata["prob"][1] == 0.9
+    assert np.isnan(merged_pred.point_metadata["prob"][2])
+
+
+def test_labels_trim_preserves_point_metadata(centered_pair, tmp_path):
+    """`Labels.trim` preserves per-point metadata and saves it to SLP 3.0."""
+    labels = load_slp(centered_pair)
+    lf = labels[(labels.video, 100)]
+    n_nodes = len(lf.instances[0].skeleton)
+    expected = np.linspace(0.1, 0.9, n_nodes)
+    lf.instances[0].point_metadata["p_vis"] = expected
+
+    out = tmp_path / "trimmed_meta.slp"
+    trimmed = labels.trim(out, np.arange(100, 105), slp_version="v3")
+    assert_equal(trimmed[0].instances[0].point_metadata["p_vis"], expected)
+    reloaded = load_slp(out)
+    assert_equal(reloaded[0].instances[0].point_metadata["p_vis"], expected)
 
 
 # --- #592: merging must not join different cameras that share a file name ------

@@ -2259,3 +2259,91 @@ def test_instance3d_none_edge_cases():
     pred_both_none.permute_points({"A": "B", "B": "A"})
     assert pred_both_none.points is None
     assert pred_both_none.point_scores is None
+
+
+@pytest.mark.parametrize("cls", [Instance, PredictedInstance])
+def test_instance_point_metadata_lifecycle(cls):
+    """Per-point metadata validates length, permutes, remaps, copies, and pickles."""
+    skel = _make_symmetric_skeleton()
+    xy = np.array([[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [5, 5]], dtype=float)
+    pm_in = {
+        "p_vis": np.array([0.9, 0.1, 0.8, 0.2, np.nan, 0.5], dtype=np.float32),
+        "in_crop": np.array([True, True, False, True, False, True]),
+        "tag": ["nose", "eL", "eR", None, "pR", "tail"],
+    }
+    inst = cls.from_numpy(xy, skeleton=skel, point_metadata=pm_in)
+    assert inst.point_metadata.n_points == len(skel)
+    assert inst.point_metadata["p_vis"].dtype == np.float64
+    assert inst.point_metadata["in_crop"].dtype == bool
+    assert inst.point_metadata["tag"].tolist() == [
+        "nose",
+        "eL",
+        "eR",
+        None,
+        "pR",
+        "tail",
+    ]
+
+    # Wrong length raises immediately on item set or whole-dict replacement.
+    with pytest.raises(ValueError, match="skeleton nodes"):
+        inst.point_metadata["bad"] = [1, 2]
+    with pytest.raises(ValueError, match="skeleton nodes"):
+        inst.point_metadata = {"bad": [1, 2]}
+
+    # swap_points() swaps point_metadata in lockstep with points.
+    inst.swap_points()
+    assert inst.point_metadata["tag"].tolist() == [
+        "nose",
+        "eR",
+        "eL",
+        "pR",
+        None,
+        "tail",
+    ]
+    assert np.isclose(inst.point_metadata["p_vis"][1], 0.8)
+    assert np.isclose(inst.point_metadata["p_vis"][2], 0.1)
+    assert np.isnan(inst.point_metadata["p_vis"][3])
+    assert np.isclose(inst.point_metadata["p_vis"][4], 0.2)
+    assert inst.point_metadata["in_crop"].tolist() == [
+        True,
+        False,
+        True,
+        False,
+        True,
+        True,
+    ]
+
+    # permute_points() permutes point_metadata too.
+    inst.permute_points({"nose": "tail", "tail": "nose"})
+    assert inst.point_metadata["tag"][0] == "tail"
+    assert inst.point_metadata["tag"][5] == "nose"
+
+    # copy and pickle preserve point_metadata with independent arrays.
+    for restored in (copy.deepcopy(inst), pickle.loads(pickle.dumps(inst))):
+        assert restored.point_metadata == inst.point_metadata
+        assert restored.point_metadata is not inst.point_metadata
+        assert restored.point_metadata["p_vis"] is not inst.point_metadata["p_vis"]
+        assert restored.point_metadata.n_points == len(skel)
+
+    # Old pickle state without `point_metadata` restores empty and bound.
+    state = inst.__getstate__()
+    del state["point_metadata"]
+    old_restored = cls.__new__(cls)
+    old_restored.__setstate__(state)
+    assert old_restored.point_metadata == {}
+    assert old_restored.point_metadata.n_points == len(skel)
+
+    # replace_skeleton remaps matching nodes and leaves unmapped nodes missing.
+    new_skel = Skeleton(["tail", "ear_L", "new_node"])
+    inst.replace_skeleton(new_skel)
+    assert inst.point_metadata.n_points == 3
+    assert inst.point_metadata["tag"].tolist() == ["nose", "eR", None]
+    assert inst.point_metadata["in_crop"].tolist() == [True, False, None]
+    assert np.isnan(inst.point_metadata["p_vis"][2])
+
+    # update_skeleton(names_only=False) updates n_points even when initially empty.
+    empty_inst = cls.empty(Skeleton(["A", "B"]))
+    empty_inst.replace_skeleton(Skeleton(["A", "B", "C"]))
+    assert empty_inst.point_metadata.n_points == 3
+    empty_inst.point_metadata["v"] = [1, 2, 3]
+    assert empty_inst.point_metadata["v"].tolist() == [1, 2, 3]

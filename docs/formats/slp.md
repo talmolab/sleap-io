@@ -68,8 +68,10 @@ file.slp
 │   ├── x, y                     # Dataset: float64 coordinates (NaN = no location)
 │   ├── visible                  # Dataset: bool, visible in the image
 │   ├── verified                 # Dataset: bool, a human acted on the point (was `complete`)
-│   └── labeled                  # Dataset: bool, stored as labeled | visible
-├── /pred_points/                # Group: Predicted points, columns as /points plus `score` (3.0+)
+│   ├── labeled                  # Dataset: bool, stored as labeled | visible
+│   └── metadata/                # Group: per-point metadata, one group per key (optional)
+│       └── <key>/values, present
+├── /pred_points/                # Group: Predicted points, columns as /points plus `score` and optional `metadata/` (3.0+)
 ├── /negative_frames             # Dataset: Negative frame markers (files before 3.0, optional)
 │
 ├── /bboxes/                     # Group: Columnar bounding box storage (Format 2.0+)
@@ -1183,6 +1185,7 @@ From format 3.0, `/points` is a group with one 1-D dataset per column:
 | `visible` | `bool` | Visible in the image. `False` covers occluded and out-of-view points. |
 | `verified` | `bool` | A human placed, moved or toggled the point (the SLEAP GUI sets it). Stored but not interpreted. Named `complete` before 3.0. |
 | `labeled` | `bool` | The source annotated this node. Written as `labeled \| visible`, since a visible point is always labeled. |
+| `metadata/` | group | Per-point [metadata](#record-metadata) |
 
 Together the flags and coordinates give the four
 [point states](../model/poses.md#point-flags-and-states): visible, occluded (hidden
@@ -1340,7 +1343,7 @@ With `"auto"`, a save writes format 3.0 when:
    such labels count as loaded from it); or
 3. the labels hold something only format 3.0 can store: points marked as not
    labeled (`labeled=False`), occluded estimates (hidden points with
-   coordinates, `PointState.OCCLUDED`), metadata on instances, frames or
+   coordinates, `PointState.OCCLUDED`), metadata on points, instances, frames or
    bounding boxes (see [Record Metadata](#record-metadata)), or unknown columns
    kept from a file written by a newer sleap-io. The save then warns once
    (`sio.SlpLayoutWarning`), naming what forced it.
@@ -1509,30 +1512,38 @@ Which older readers read which case:
 ## Record Metadata
 
 Instances, frames and bounding boxes can carry a `metadata` dictionary of scalar
-values (see [metadata](../model/poses.md#metadata)). From format 3.0 each key is
-stored as a column of its table:
+values, and instances can also carry per-point `point_metadata` columns aligned to
+their skeleton nodes (see [metadata](../model/poses.md#metadata)). From format 3.0
+each key is stored as a column of its table:
 
 ```
+/points/metadata/<key>/values       bool | i8 | f8 | vlen UTF-8 str, one row per user point
+/points/metadata/<key>/present      bool, written only when some user points lack the key
+/pred_points/metadata/<key>/...     the same, one row per predicted point
 /instances/metadata/<key>/values    bool | i8 | f8 | vlen UTF-8 str, one row per instance
 /instances/metadata/<key>/present   bool, written only when some instances lack the key
 /frames/metadata/<key>/...          the same, one row per frame
 /bboxes/metadata/<key>/...          the same, one row per bounding box
 ```
 
-* Every record of a table holds one kind of value per key (`bool`, `int`, `float` or
-  `str`; `int` and `float` mix as `float`), checked by
+* Every record (or point) of a table holds one kind of value per key (`bool`,
+  `int`, `float` or `str`; `int` and `float` mix as `float`), checked by
   [`Labels.check_metadata()`][sleap_io.Labels.check_metadata] before anything is
-  written.
-* Records that lack a key (or hold `None`) get a placeholder value (`False`, `0`,
-  NaN or `""`) with `present` set to `False`, and read back without the key. Keys
-  that no record holds aren't written.
+  written. User points (`/points`) and predicted points (`/pred_points`) are
+  separate tables.
+* Records or points that lack a key (or hold `None`, or `NaN` for float point
+  metadata) get a placeholder value (`False`, `0`, NaN or `""`) with `present`
+  set to `False`, and read back without the key (or as `None`/`NaN` when other
+  nodes on the same instance have values). Keys that no record or point holds
+  aren't written.
 * Readers ignore members of `metadata/` that aren't a group with a 1-D `values`
   dataset of one of these kinds. String values may also be stored as fixed-length
   strings.
-* Lazy-loaded labels keep the instance and frame metadata columns beside the raw
-  tables, so lazy saves write them back unchanged. Boxes are read into objects
-  even by lazy loads, so their metadata travels with them.
-* The 2.x layout stores no metadata: `slp_version="auto"` writes format 3.0 when there is any, and `slp_version="v2"` drops it with a warning.
+* Lazy-loaded labels keep the point, predicted point, instance and frame metadata
+  columns beside the raw tables, so lazy saves write them back unchanged. Boxes
+  are read into objects even by lazy loads, so their metadata travels with them.
+* The 2.x layout stores no metadata: `slp_version="auto"` writes format 3.0 when
+  there is any, and `slp_version="v2"` drops it with a warning.
 
 ## Negative Frames
 
@@ -1613,7 +1624,7 @@ Labels (lazy mode)
 │   ├── instances_data (numpy array)
 │   ├── points_data (numpy array)
 │   ├── pred_points_data (numpy array)
-│   └── instance_metadata, frame_metadata (metadata columns)
+│   └── point_metadata, pred_point_metadata, instance_metadata, frame_metadata (metadata columns)
 └── LazyFrameList
     └── Materializes frames on-demand
 ```
@@ -2022,6 +2033,7 @@ Different data structures use different on-disk representations, chosen per subs
 |---|---|---|---|---|
 | Labeled frames / instances | `/frames`, `/instances` | columnar group (compound before 3.0) | **3.0** | ✅ (2.x files) |
 | Instance / frame metadata | `/instances/metadata/`, `/frames/metadata/` | columnar group (one per key) | **3.0** | n/a |
+| Point metadata | `/points/metadata/`, `/pred_points/metadata/` | columnar group (one per key) | **3.0** | n/a |
 | 2D points | `/points`, `/pred_points` | columnar group (compound before 3.0) | **3.0** | ✅ (2.x files) |
 | Negative frames | `/frames/is_negative` (`/negative_frames` before 3.0) | columnar (compound before 3.0) | **3.0** | ✅ (2.x files) |
 | Segmentation masks (table) | `/masks` (compound before 3.0) | columnar group | **3.0** | ✅ (2.x files) |
@@ -2248,7 +2260,7 @@ Minor handling improvements for tracking_score (no schema change from 1.2).
 - `/frames/is_negative` replaces the `/negative_frames` dataset, which is still read from older files
 - `tracking_score` NaN reads as `None`
 - Every remaining compound table is a group of columns too, so a 3.0 file holds no compound dataset: [`/rois`](#regions-of-interest-rois) (with its `wkb` buffer and `name`/`category`/`source` columns, replacing `/roi_wkb` and the `/roi_*` string datasets), [`/masks`](#segmentation-masks) (with `rle` and `score_maps/`, replacing `/mask_rle`, `/mask_*` and `/mask_score_map*`), [`/label_images`](#label-images) (with `data`, `objects/` and `score_maps/`, replacing `/label_image_*`), `/identity/links`, `/categories/links` and the [`/session_data`](#sessions) tables. Converted tables use the same number types, and byte data stays in flat `uint8` buffers with start/end ranges and today's gzip defaults
-- New per-record metadata columns in `/instances/metadata/`, `/frames/metadata/` and `/bboxes/metadata/` (see [Record Metadata](#record-metadata))
+- New per-record and per-point metadata columns in `/points/metadata/`, `/pred_points/metadata/`, `/instances/metadata/`, `/frames/metadata/` and `/bboxes/metadata/` (see [Record Metadata](#record-metadata))
 - Every table is range-checked on read: strictly for 3.0 tables, with a warning for older ones
 - New per-point `labeled` column, so unlabeled points round-trip; `complete` is renamed `verified`
 - Unknown columns are carried through re-saves, and `/metadata` gains an optional `required_features` attribute

@@ -98,6 +98,24 @@ def _with_metadata(labels: Labels) -> Labels:
     return labels
 
 
+def _with_point_metadata(labels: Labels) -> Labels:
+    labels[0].instances[0].point_metadata["vis_prob"] = np.array([0.9, 0.2, 0.8])
+    return labels
+
+
+def _with_pred_point_metadata(labels: Labels) -> Labels:
+    skel = labels.skeletons[0]
+    pred = PredictedInstance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+        skeleton=skel,
+        point_scores=np.array([0.8, 0.9, 0.7]),
+        score=0.9,
+        point_metadata={"p_visible": np.array([0.95, 0.1, 0.85])},
+    )
+    labels[0].instances.append(pred)
+    return labels
+
+
 @pytest.fixture(autouse=True)
 def _no_switch(monkeypatch):
     """Run each test with the format 3.0 defaults off, whatever the environment."""
@@ -128,7 +146,15 @@ def test_new_labels_are_saved_in_the_2x_layout(tmp_path):
     [
         (_with_unlabeled, "1 point(s) marked as not labeled"),
         (_with_occluded, "1 occluded point(s)"),
-        (_with_metadata, "metadata on instances, frames or bounding boxes"),
+        (_with_metadata, "metadata on points, instances, frames or bounding boxes"),
+        (
+            _with_point_metadata,
+            "metadata on points, instances, frames or bounding boxes",
+        ),
+        (
+            _with_pred_point_metadata,
+            "metadata on points, instances, frames or bounding boxes",
+        ),
     ],
 )
 @pytest.mark.parametrize("lazy", [False, True])

@@ -320,8 +320,8 @@ labels.save("output.pkg.slp", embed=True)
 SLP files are written in the 2.x layout that sleap-io < 0.10 and SLEAP can open,
 unless the labels were loaded from a [format 3.0](../formats/slp.md#format-30-current)
 file or hold something only format 3.0 can store: [unlabeled
-points](poses.md#point-flags-and-states), instance, frame or bounding box
-`metadata`, or unknown columns from a newer file. Such a save writes format 3.0
+points](poses.md#point-flags-and-states), point, instance, frame or bounding box
+metadata, or unknown columns from a newer file. Such a save writes format 3.0
 and warns once. `slp_version="v3"` always writes format 3.0, and
 `slp_version="v2"` always the 2.x layout; there, unlabeled points raise a
 `ValueError` before anything is written unless `unlabeled_as="absent"` saves them
