@@ -6212,8 +6212,12 @@ def _point_metadata_columns(
             # array under a key that is an int, bool or str column in this table.
             arr, has_value = point_metadata_column(arr)
             values, present = columns[key]
-            values[offset:end][has_value] = arr[has_value]
-            present[offset:end] = has_value
+            if has_value is None:
+                values[offset:end] = arr
+                present[offset:end] = True
+            else:
+                values[offset:end][has_value] = arr[has_value]
+                present[offset:end] = has_value
         offset = end
     return {
         key: (values, None if present.all() else present)

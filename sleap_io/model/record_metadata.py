@@ -35,6 +35,8 @@ import numpy as np
 _MAX_EXACT_FLOAT_INT = 2**53
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
+# Metadata kinds by numpy dtype kind. Object arrays hold strings or missing values.
+_ARRAY_KINDS = {"b": "bool", "i": "int", "f": "float"}
 
 
 def _check_key(key: Any) -> str:
@@ -587,7 +589,9 @@ def to_point_metadata(
     return PointMetadata(value, n_points=n_points)
 
 
-def point_metadata_column(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def point_metadata_column(
+    values: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None]:
     """Return a point metadata array in canonical form, and which points have a value.
 
     Args:
@@ -597,7 +601,7 @@ def point_metadata_column(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     Returns:
         A tuple of `(values, present)`: the column (see
         `normalize_point_metadata_values`) and a `bool` array that is `False` where
-        the value is missing (`None` or `NaN`).
+        the value is missing (`None` or `NaN`), or `None` if every point has one.
 
     Raises:
         TypeError: If an object array holds unsupported or mixed values.
@@ -610,8 +614,8 @@ def point_metadata_column(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     elif values.dtype.kind == "f":
         present = ~np.isnan(values)
     else:
-        present = np.ones(len(values), dtype=bool)
-    return values, present
+        return values, None
+    return values, None if present.all() else present
 
 
 def point_metadata_column_kinds(instances: Iterable[Any], table: str) -> dict[str, str]:
@@ -648,15 +652,15 @@ def point_metadata_column_kinds(instances: Iterable[Any], table: str) -> dict[st
                 arr, present = point_metadata_column(arr)
             except (TypeError, OverflowError) as e:
                 raise type(e)(f"Metadata key {key!r} in {table}: {e}") from e
-            if not present.any():
+            if present is not None:
+                arr = arr[present]
+            if len(arr) == 0:
                 continue
-            kind = metadata_kind(arr[present][:1].tolist()[0])
-            if kind == "int":
-                ints = arr[present].astype(np.int64)
-                if np.any(
-                    (ints > _MAX_EXACT_FLOAT_INT) | (ints < -_MAX_EXACT_FLOAT_INT)
-                ):
-                    big_ints.add(key)
+            kind = _ARRAY_KINDS.get(arr.dtype.kind) or metadata_kind(arr[0])
+            if kind == "int" and (
+                arr.max() > _MAX_EXACT_FLOAT_INT or arr.min() < -_MAX_EXACT_FLOAT_INT
+            ):
+                big_ints.add(key)
             current = kinds.get(key)
             if current is None or current == kind:
                 kinds[key] = kind
