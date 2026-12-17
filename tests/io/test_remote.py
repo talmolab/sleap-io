@@ -13,9 +13,11 @@ live-internet test is marked ``@pytest.mark.live``.
 import asyncio
 import builtins
 import gc
+import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +26,7 @@ import urllib.parse
 import warnings
 from collections import namedtuple
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import aiohttp
 import fsspec
@@ -3208,3 +3211,172 @@ def test_download_gdrive_uses_shared_http_client(
         release.set()
     assert httpserver.log[0][0].host == "drive.invalid"
     assert [session.timeout.total for session in sessions] == [None]
+
+
+# ---------------------------------------------------------------------------
+# Garbage collection during a remote HDF5 read
+# ---------------------------------------------------------------------------
+
+#: Reads an HDF5 file from a local server while garbage that owns an h5py object is
+#: waiting for the collector, which is made to run on fsspec's thread. Run in a process
+#: of its own: when it deadlocks, no exception or signal handler can get it out.
+_GC_DURING_READ = """
+import gc, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import fsspec.implementations.http as http
+import h5py
+
+from sleap_io.io import _remote
+
+path = sys.argv[1]
+body = open(path, "rb").read()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):
+        self.do_GET(head=True)
+
+    def do_GET(self, head=False):
+        span = self.headers.get("Range")
+        start, end = 0, len(body) - 1
+        if span:
+            start, end = (int(x) for x in span.split("=")[1].split("-"))
+            end = min(end, len(body) - 1)
+        self.send_response(206 if span else 200)
+        self.send_header("Accept-Ranges", "bytes")
+        if span:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        if not head:
+            self.wfile.write(body[start : end + 1])
+
+
+class Cycle:
+    pass
+
+
+def make_garbage():
+    cycle = Cycle()
+    cycle.itself, cycle.file = cycle, h5py.File(path, "r")
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+gc.collect()
+gc.set_threshold(100_000)  # Not before the request below.
+make_garbage()
+n_requests = 0
+fetch_range = http.HTTPFile.async_fetch_range
+
+
+async def fetch_and_allocate(self, start, end):
+    # Allocate enough for an automatic collection on this thread.
+    global n_requests
+    n_requests += 1
+    gc.set_threshold(10, 1, 1)
+    kept = [[] for _ in range(10_000)]
+    gc.set_threshold(100_000)
+    return await fetch_range(self, start, end)
+
+
+http.HTTPFile._fetch_range = http.sync_wrapper(fetch_and_allocate)
+
+url = f"http://127.0.0.1:{server.server_port}/labels.slp"
+with h5py.File(_remote.open_url(url, block_size=2**12), "r") as f:
+    names = []
+    f.visit(names.append)
+assert names and n_requests > 1 and gc.isenabled()
+print("done")
+"""
+
+
+def test_gc_during_remote_hdf5_read_does_not_deadlock(slp_minimal_pkg):
+    """A collection on fsspec's thread would wait for h5py's lock forever."""
+    result = subprocess.run(
+        [sys.executable, "-c", _GC_DURING_READ, str(slp_minimal_pkg)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "done"
+
+
+def test_gc_pause_restores_the_previous_state():
+    """Nested and overlapping pauses resume once, and only if gc was enabled."""
+    assert gc.isenabled()
+    with _remote._gc_paused:
+        assert not gc.isenabled()
+        with _remote._gc_paused:
+            assert not gc.isenabled()
+        assert not gc.isenabled()
+    assert gc.isenabled()
+
+    with pytest.raises(OSError):
+        with _remote._gc_paused:
+            raise OSError
+    assert gc.isenabled()
+
+    gc.disable()
+    try:
+        with _remote._gc_paused:
+            pass
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_gc_pause_is_reset_in_a_forked_child(enabled):
+    """What a child runs: nobody there would end the pauses of the parent's threads."""
+    pause = _remote._PauseGC()
+    if not enabled:
+        gc.disable()
+    try:
+        pause.__enter__()
+        assert not gc.isenabled()
+        pause._after_fork()
+        assert gc.isenabled() == enabled
+        assert pause._depth == 0
+        pause._after_fork()  # Forked outside a pause: nothing to undo.
+        assert gc.isenabled() == enabled
+    finally:
+        gc.enable()
+
+
+def test_pause_gc_in_fetches_without_a_loop_or_a_cache():
+    """A filesystem without an event loop fetches as is; other files are left alone."""
+    seen = []
+
+    def fetch(start, end):
+        seen.append((start, end, gc.isenabled()))
+        return b"data"
+
+    file_like = SimpleNamespace(cache=SimpleNamespace(fetcher=fetch), fs=None)
+    assert _remote._pause_gc_in_fetches(file_like) is file_like
+    assert file_like.cache.fetcher(0, 4) == b"data"
+    assert seen == [(0, 4, False)]
+    assert gc.isenabled()
+
+    in_memory = io.BytesIO(b"data")
+    assert _remote._pause_gc_in_fetches(in_memory) is in_memory
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_gc_pause_does_not_outlive_a_fork():
+    """A process forked during a pause collects garbage again."""
+    with _remote._gc_paused:
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0 if gc.isenabled() and _remote._gc_paused._depth == 0 else 1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
