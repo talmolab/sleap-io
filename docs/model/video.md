@@ -238,7 +238,7 @@ sio.set_default_decoder_threads(None)  # back to the library defaults
 video = sio.load_video("video.mp4", decoder_threads=1)  # for one video
 ```
 
-`0` lets the decoder choose, which is also what happens when nothing is set. The default applies to the `opencv` and `pyav` plugins in this process, when a reader is opened; a reader that is already open keeps its threads until it is closed. A number given for one video lasts until that video is closed and opened again. A pickled video takes the default in use with it, so it decodes with the same number of threads in a worker process that has no default of its own.
+`0` lets the decoder choose, which is also what happens when nothing is set. The default applies to the `opencv` and `pyav` plugins in this process, when a reader is opened; a reader that is already open keeps its threads until it is closed. A number given for one video lasts until that video is closed and opened again, and a copy of the video (`copy.deepcopy`) keeps it. A pickled video takes the default in use with it, so it decodes with the same number of threads in a worker process that has no default of its own.
 
 ### GPU decoding with NVDEC
 

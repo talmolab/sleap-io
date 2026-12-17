@@ -242,6 +242,12 @@ class Video:
     _url_stream_mode: str = attrs.field(
         init=False, default="blockcache", repr=False, eq=False
     )
+    # The `decoder_threads` of the backend of the video this one is a copy of, for
+    # the backend that `open()` makes. Not kept in `backend_metadata`, which is
+    # written to labels files as it is when the video is closed.
+    _decoder_threads: int | None = attrs.field(
+        init=False, default=None, repr=False, eq=False
+    )
 
     EXTS = MediaVideo.EXTS + HDF5Video.EXTS + ImageVideo.EXTS + ("seq",)
 
@@ -310,9 +316,12 @@ class Video:
             backend=None,
             backend_metadata=backend_metadata,
             source_video=self.source_video,
-            open_backend=self.open_backend,
+            open_backend=False,
             frame_timestamps=self.frame_timestamps,
         )
+        new_video._decoder_threads = self._backend_decoder_threads()
+        new_video.open_backend = self.open_backend
+        new_video.__attrs_post_init__()
 
         memo[id(self)] = new_video
 
@@ -339,6 +348,12 @@ class Video:
         _restore_fields(self, state)
         if "frame_timestamps" not in state:
             self.frame_timestamps = _backend_frame_timestamps(self.backend)
+
+    def _backend_decoder_threads(self) -> int | None:
+        """Return the `decoder_threads` chosen for the backend, open or not."""
+        if self.backend is None:
+            return self._decoder_threads
+        return getattr(_uncropped(self.backend), "decoder_threads", None)
 
     def _metadata_from_backend(self) -> dict[str, Any]:
         """Return what `backend_metadata` should remember of the current backend.
@@ -1100,6 +1115,9 @@ class Video:
         if self.frame_timestamps is not None:
             backend_kwargs["frame_timestamps"] = self.frame_timestamps
 
+        if self._decoder_threads is not None:
+            backend_kwargs["decoder_threads"] = self._decoder_threads
+
         # Create new backend. Forward the URL auth context so a reopened remote
         # HDF5Video stays authenticated (the previous backend, and its headers,
         # were dropped by self.close() above).
@@ -1131,6 +1149,8 @@ class Video:
             # Try to remember values from previous backend if available and not
             # specified.
             self.backend_metadata.update(self._metadata_from_backend())
+            # It belongs to the backend: one opened again uses the default.
+            self._decoder_threads = None
 
             # Deterministically release the backend's open handles (the cached
             # reader and, for a remote HDF5Video, the fsspec URL file-like)

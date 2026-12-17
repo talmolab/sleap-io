@@ -117,7 +117,41 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             if self.__dict__.get("_closed", False):
                 return
             self.__dict__["_closed"] = True
-            super().close()
+            if not self._close_without_collecting():
+                super().close()
+
+        def _close_without_collecting(self) -> bool:
+            """Close a reader that built no filter graph, without `gc.collect()`.
+
+            imageio's `close` collects garbage to free the reference cycle of a
+            PyAV filter graph on this thread. Without a graph there is nothing to
+            free, and a metadata read closes the reader it opened, so the collection
+            would run for every `video.shape`. Everything else imageio's `close`
+            does (2.38.2) is kept. Returns False, closing nothing, if this reader
+            builds a filter graph, writes, or lacks the attributes relied on here,
+            so that imageio closes it.
+            """
+            request = getattr(self, "request", None)
+            mode = getattr(getattr(request, "mode", None), "io_mode", None)
+            if (
+                any(
+                    name not in self.__dict__
+                    for name in ("_video_filter", "_video_stream", "_container")
+                )
+                or self._video_filter is not None
+                or getattr(mode, "value", None) != "r"
+            ):
+                return False
+            self._video_stream = None
+            if self._container is not None:
+                self._container.close()
+            # PyAV keeps a swscale worker pool on a thread-local, as imageio's
+            # `close` works around too: dropping the reformatter joins its workers.
+            thread_local = getattr(av.video.frame, "_thread_local", None)
+            if getattr(thread_local, "reformatter", None) is not None:
+                del thread_local.reformatter
+            request.finish()
+            return True
 
         def read(self, *, thread_type: str | None = None, **kwargs) -> np.ndarray:
             """Read frame(s), applying `thread_type` safely when supported."""
@@ -1581,6 +1615,7 @@ class VideoBackend:
         return np.stack([self.get_frame(i) for i in frame_inds], axis=0)
 
     @_remote._redacting_errors()
+    @_closes_new_reader
     def read_test_frame(self) -> np.ndarray:
         """Read a single frame from the video to test for grayscale.
 
@@ -3319,6 +3354,7 @@ class HDF5Video(VideoBackend):
         return self._stored_channels
 
     @_remote._redacting_errors()
+    @_closes_new_reader
     def read_test_frame(self) -> np.ndarray:
         """Read a single frame from the video to test for grayscale."""
         if self.frame_map:
@@ -3399,6 +3435,7 @@ class HDF5Video(VideoBackend):
                 raise IndexError(f"Frame index {frame_idx} out of range.")
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def get_frame_raw_bytes(self, frame_idx: int) -> np.ndarray | None:
         """Get raw encoded bytes for a frame without decoding.
 
@@ -3556,6 +3593,7 @@ class HDF5Video(VideoBackend):
             return False
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def read_crop(
         self,
         frame_idx: int,
@@ -3599,6 +3637,7 @@ class HDF5Video(VideoBackend):
             return None
 
     @_remote._redacting_errors()
+    @_keeps_reader
     def read_crops(
         self,
         frame_inds: list,
