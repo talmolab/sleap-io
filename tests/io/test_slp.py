@@ -7,6 +7,7 @@ import shutil
 import sys
 import warnings
 import zlib
+from contextvars import copy_context
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +47,7 @@ from sleap_io import (
 )
 from sleap_io.io._slp_inspect import _inspect_record_metadata_from_hdf5
 from sleap_io.io.slp import (
+    _SAVE_METADATA_KINDS,
     LEGACY_INSTANCE_DTYPE,
     LI_DTYPE,
     METADATA_ATTR_SIZE_LIMIT,
@@ -16606,6 +16608,32 @@ def test_save_checks_metadata_kinds_once(tmp_path):
     assert _CountingLabels.n_checks == 1
     loaded = load_slp(str(tmp_path / "once.slp")).labeled_frames[0].instances[0]
     assert loaded.point_metadata["in_crop"].tolist() == [True, True, False]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_context_copied_during_a_save_does_not_keep_the_labels(tmp_path, fails):
+    """Asyncio copies the context for each timer of a request, and keeps it after.
+
+    If a copy held the labels, their open HDF5 files would be freed on the event loop's
+    thread, which waits forever for h5py's lock while a remote file is being read.
+    """
+    copies = []
+
+    class CopyingLabels(Labels):
+        def check_metadata(self):
+            copies.append(copy_context())
+            if fails:
+                raise ValueError("stopped")
+            return super().check_metadata()
+
+    labels = _labels_with_point_metadata()
+    labels = CopyingLabels(
+        labels.labeled_frames, videos=labels.videos, skeletons=labels.skeletons
+    )
+    with pytest.raises(ValueError) if fails else pytest.warns(SlpLayoutWarning):
+        save_slp(labels, str(tmp_path / "a.slp"))
+    assert len(copies) == 1
+    assert copies[0][_SAVE_METADATA_KINDS] == {}
 
 
 @pytest.mark.parametrize("lazy", [False, True])

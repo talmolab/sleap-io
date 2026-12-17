@@ -6693,11 +6693,17 @@ def _memoize_metadata_kinds(func: Callable) -> Callable:
 
     @wraps(func)
     def wrapper(*args, **kwargs):
-        token = _SAVE_METADATA_KINDS.set({})
+        memo = {}
+        token = _SAVE_METADATA_KINDS.set(memo)
         try:
             return func(*args, **kwargs)
         finally:
             _SAVE_METADATA_KINDS.reset(token)
+            # A copy of this context can outlive the save: asyncio keeps one per timer
+            # of a request made meanwhile. It must not keep the labels alive, and then
+            # free their open HDF5 files on the event loop's thread, which can deadlock
+            # with a thread that reads a remote file while it holds h5py's lock.
+            memo.clear()
 
     return wrapper
 
