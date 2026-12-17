@@ -13,6 +13,7 @@ live-internet test is marked ``@pytest.mark.live``.
 import asyncio
 import builtins
 import gc
+import io
 import json
 import os
 import signal
@@ -25,6 +26,7 @@ import urllib.parse
 import warnings
 from collections import namedtuple
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import aiohttp
 import fsspec
@@ -3331,6 +3333,42 @@ def test_gc_pause_restores_the_previous_state():
         assert not gc.isenabled()
     finally:
         gc.enable()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_gc_pause_is_reset_in_a_forked_child(enabled):
+    """What a child runs: nobody there would end the pauses of the parent's threads."""
+    pause = _remote._PauseGC()
+    if not enabled:
+        gc.disable()
+    try:
+        pause.__enter__()
+        assert not gc.isenabled()
+        pause._after_fork()
+        assert gc.isenabled() == enabled
+        assert pause._depth == 0
+        pause._after_fork()  # Forked outside a pause: nothing to undo.
+        assert gc.isenabled() == enabled
+    finally:
+        gc.enable()
+
+
+def test_pause_gc_in_fetches_without_a_loop_or_a_cache():
+    """A filesystem without an event loop fetches as is; other files are left alone."""
+    seen = []
+
+    def fetch(start, end):
+        seen.append((start, end, gc.isenabled()))
+        return b"data"
+
+    file_like = SimpleNamespace(cache=SimpleNamespace(fetcher=fetch), fs=None)
+    assert _remote._pause_gc_in_fetches(file_like) is file_like
+    assert file_like.cache.fetcher(0, 4) == b"data"
+    assert seen == [(0, 4, False)]
+    assert gc.isenabled()
+
+    in_memory = io.BytesIO(b"data")
+    assert _remote._pause_gc_in_fetches(in_memory) is in_memory
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
