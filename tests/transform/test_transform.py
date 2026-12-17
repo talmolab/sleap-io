@@ -179,6 +179,16 @@ class TestTransform:
         # All points should remain NaN
         assert np.isnan(result).all()
 
+    @pytest.mark.parametrize("angle", [90, 180, 270, -90, 30, 33, 45])
+    @pytest.mark.parametrize("size", [(300, 200), (301, 201), (300, 201), (100, 100)])
+    def test_rotation_output_size_matches_frame(self, angle, size):
+        """output_size equals the shape of the frame that PIL returns."""
+        width, height = size
+        transform = Transform(rotate=angle)
+        frame = np.zeros((height, width), dtype=np.uint8)
+        out = transform.apply_to_frame(frame)
+        assert transform.output_size(size) == (out.shape[1], out.shape[0])
+
 
 # ============================================================================
 # Center Pixel Indexing Tests
@@ -258,6 +268,26 @@ class TestCenterPixelIndexing:
         # Each corner should swap with its diagonal opposite
         expected = np.array([[99, 99], [0, 99], [0, 0], [99, 0]], dtype=np.float64)
         np.testing.assert_array_almost_equal(result, expected)
+
+    @pytest.mark.parametrize("angle", [90, 180, 270])
+    def test_rotation_points_follow_bright_pixel(self, angle):
+        """Points land on the pixel that carries the landmark after rotation."""
+        width, height, x, y = 300, 200, 10, 20
+        frame = np.zeros((height, width), dtype=np.uint8)
+        frame[y, x] = 255
+        transform = Transform(rotate=angle)
+        out = transform.apply_to_frame(frame)
+        row, col = np.unravel_index(np.argmax(out), out.shape)
+        result = transform.apply_to_points(
+            np.array([[x, y]], dtype=np.float64), (width, height)
+        )
+        expected = {
+            90: (height - 1 - y, x),
+            180: (width - 1 - x, height - 1 - y),
+            270: (y, width - 1 - x),
+        }[angle]
+        assert (col, row) == expected
+        np.testing.assert_array_almost_equal(result, [expected])
 
 
 # ============================================================================
@@ -900,7 +930,8 @@ class TestIntegration:
         transform = Transform(rotate=45)
 
         # For a 100x100 frame rotated 45 degrees:
-        # new_width = ceil(100*cos(45) + 100*sin(45)) = ceil(141.4) = 142
+        # PIL rotates the corners about (50, 50) and takes ceil(max) - floor(min):
+        # new_width = ceil(120.71) - floor(-20.71) = 121 + 21 = 142
         # new_center = (142-1)/2 = 70.5 (center pixel indexing)
 
         # True center of 100x100 image with center pixel indexing
@@ -1565,6 +1596,17 @@ class TestVideoTransforms:
 
         assert result.shape[1] == expected_h
         assert result.shape[2] == expected_w
+
+    def test_transform_embedded_video_rotation_shape(self, tmp_path, slp_minimal_pkg):
+        """The stored shape of a rotated embedded video matches its frames."""
+        labels = sio.load_slp(slp_minimal_pkg)
+        result = transform_labels(
+            labels=labels,
+            transforms=Transform(rotate=180),
+            output_path=tmp_path / "rotated.pkg.slp",
+        )
+        video = result.videos[0]
+        assert video.shape[1:3] == video[0].shape[:2]
 
     def test_transform_labels_embedded(self, tmp_path, slp_minimal_pkg):
         """Test transform_labels with embedded video."""
