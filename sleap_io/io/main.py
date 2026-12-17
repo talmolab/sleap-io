@@ -310,8 +310,9 @@ def save_slp(
             the optional `/preview` HDF5 group for fast out-of-band previews (such
             as macOS Finder Quick Look) when videos are external/linked. One of
             `"auto"` (default: preserve attached previews, skip embedded `.pkg.slp`
-            saves, or capture 1 frame if a non-embedded video reader is already
-            active), `True` (capture 1 frame), `False` or `0` (omit `/preview`), or
+            saves, or capture 1 frame if a local, non-embedded video has been
+            read: its reader is open, or its shape was read from the file),
+            `True` (capture 1 frame), `False` or `0` (omit `/preview`), or
             a positive integer count of preview frames to store.
 
     Notes:

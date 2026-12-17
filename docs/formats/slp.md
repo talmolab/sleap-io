@@ -474,8 +474,9 @@ To draw a pose on a preview, scale its coordinates by `width / orig_width` and
 
 **Writing.** The `preview` option of [`save_slp`][sleap_io.save_slp] controls
 the group: `"auto"` (the default) keeps previews the labels already hold and
-otherwise stores one frame only if a local, non-embedded video already has an
-open reader, so a save never opens a video just for a preview; `.pkg.slp` files,
+otherwise stores one frame only if a local, non-embedded video has been read
+(its reader is open, or its shape was read from the file), so a save never opens
+an untouched video just for a preview; `.pkg.slp` files,
 whose frames are embedded, get none. `True` captures one frame, an integer `n`
 captures up to `n`, and `False` or `0` writes no group. Frames are chosen from
 frames with user instances first, then other annotated frames, then frame 0,

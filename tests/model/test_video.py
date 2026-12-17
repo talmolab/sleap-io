@@ -1972,3 +1972,27 @@ def test_video_decoder_threads(centered_pair_low_quality_path, plugin):
         assert pickle.loads(pickle.dumps(video)).backend.decoder_threads is None
     finally:
         sio.set_default_decoder_threads(None)
+
+
+@pytest.mark.parametrize("plugin", ["opencv", "pyav"])
+def test_video_deepcopy_keeps_decoder_threads(centered_pair_low_quality_path, plugin):
+    """A copied video decodes with the `decoder_threads` of the original."""
+    default = Video.from_filename(centered_pair_low_quality_path, plugin=plugin)
+    video = sio.load_video(
+        centered_pair_low_quality_path, plugin=plugin, decoder_threads=1
+    )
+    copied = copy.deepcopy(video)
+    assert copied.backend.decoder_threads == 1
+    assert copy.deepcopy(copied).backend.decoder_threads == 1
+    plain = copy.deepcopy(default)
+    np.testing.assert_array_equal(copied[0], plain[0])
+
+    # It is not written to labels files, open or closed.
+    assert video_to_dict(copied) == video_to_dict(plain)
+    copied.close()
+    plain.close()
+    assert video_to_dict(copied) == video_to_dict(plain)
+
+    # As for the original, a backend opened again uses the default.
+    copied.open()
+    assert copied.backend.decoder_threads is None
