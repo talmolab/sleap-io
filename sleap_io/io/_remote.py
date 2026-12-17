@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import gc
 import importlib
 import io
 import os
@@ -25,6 +26,7 @@ import pathlib
 import posixpath
 import re
 import tempfile
+import threading
 import time
 import urllib.parse
 import warnings
@@ -1226,6 +1228,93 @@ def _open_with_retries(open_fn, *, url: str, retries: int):
             _raise_remote(e, url=url)
 
 
+class _PauseGC:
+    """Keep automatic garbage collection from running while the context is open.
+
+    Reentrant and shared by all threads: collection is paused when the first context
+    opens and resumes when the last one closes, if it was enabled to begin with. An
+    explicit `gc.collect()` still runs.
+    """
+
+    def __init__(self):
+        self._reset()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._after_fork)
+
+    def _reset(self) -> None:
+        self._lock = threading.Lock()
+        self._depth = 0
+        self._was_enabled = False
+
+    def _after_fork(self) -> None:
+        # The threads that held a context are not in the child: nobody would resume.
+        if self._depth and self._was_enabled:
+            gc.enable()
+        self._reset()
+
+    def __enter__(self) -> None:
+        with self._lock:
+            if self._depth == 0:
+                self._was_enabled = gc.isenabled()
+                gc.disable()
+            self._depth += 1
+
+    def __exit__(self, *exc_info) -> None:
+        with self._lock:
+            self._depth -= 1
+            if self._depth == 0 and self._was_enabled:
+                gc.enable()
+
+
+_gc_paused = _PauseGC()
+
+
+async def _nothing() -> None:
+    """Do nothing, on the event loop."""
+
+
+def _fetch_with_gc_paused(fetcher: Callable, loop: Any, start: int, end: int) -> bytes:
+    """Fetch a byte range with garbage collection paused.
+
+    h5py calls the file object it reads from while it holds its global lock, and
+    fsspec makes the request on the thread of its event loop while the caller waits.
+    If Python's garbage collector ran on that thread then and freed an h5py object,
+    h5py would wait there for the lock: neither thread could go on, forever.
+
+    Args:
+        fetcher: The file's own function to fetch a range.
+        loop: The event loop it makes requests on, or `None`.
+        start: First byte.
+        end: One past the last byte.
+
+    Returns:
+        The bytes.
+    """
+    with _gc_paused:
+        data = fetcher(start, end)
+        if loop is not None:
+            # Let the event loop finish what the request left it to do, so that it is
+            # idle, and starts no collection, by the time h5py goes on.
+            from fsspec.asyn import sync
+
+            sync(loop, _nothing)
+        return data
+
+
+def _pause_gc_in_fetches(file_like):
+    """Make ``file_like`` (an fsspec buffered file) safe for h5py to read from.
+
+    Only reads that make a request are affected, not those its cache answers. See
+    :func:`_fetch_with_gc_paused`.
+    """
+    cache = getattr(file_like, "cache", None)
+    fetcher = getattr(cache, "fetcher", None)
+    if fetcher is not None:
+        loop = getattr(getattr(file_like, "fs", None), "loop", None)
+        cache.fetcher = functools.partial(_fetch_with_gc_paused, fetcher, loop)
+    return file_like
+
+
 def open_url(
     url: str,
     *,
@@ -1289,15 +1378,18 @@ def open_url(
         )
 
     if stream_mode == "blockcache":
-
+        # The only mode that makes requests while h5py reads: the others have the
+        # whole file before they return.
         def _open():
-            return fs.open(
-                url,
-                mode="rb",
-                cache_type="blockcache",
-                block_size=block_size,
-                # fsspec's BlockCache uses ``maxblocks`` (no underscore).
-                cache_options={"maxblocks": max_blocks},
+            return _pause_gc_in_fetches(
+                fs.open(
+                    url,
+                    mode="rb",
+                    cache_type="blockcache",
+                    block_size=block_size,
+                    # fsspec's BlockCache uses ``maxblocks`` (no underscore).
+                    cache_options={"maxblocks": max_blocks},
+                )
             )
 
     elif stream_mode == "cache":
