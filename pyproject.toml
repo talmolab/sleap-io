@@ -123,6 +123,10 @@ convention = "google"
 "tests/**/*.py" = ["D103"]
 
 [tool.pytest.ini_options]
+# A test that runs for 5 minutes hangs: print every thread's stack and stop, instead
+# of waiting for the CI job's time limit, which says nothing about the cause.
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 filterwarnings = [
     "ignore:ROI\\.from_bbox\\(\\) is deprecated:DeprecationWarning",
     "ignore:ROI\\.from_xyxy\\(\\) is deprecated:DeprecationWarning",

@@ -2933,3 +2933,17 @@ class TestAdditionalEdgeCasesAndInspect:
         assert len(loaded[0].bboxes) == 1
         assert loaded[0].bboxes[0].track.name == "bbox_only"
         assert loaded[0].bboxes[0].instance is loaded[0].instances[0]
+
+
+def test_write_warns_point_metadata_not_saved(tmp_path):
+    """Point metadata, which analysis HDF5 doesn't store, is dropped with a warning."""
+    skel = Skeleton(["a", "b"])
+    video = Video("v.mp4", open_backend=False)
+    inst = Instance.from_numpy(
+        np.array([[1.0, 2.0], [3.0, 4.0]]),
+        skel,
+        point_metadata={"vis_p": [0.5, 0.9], "tag": ["x", None]},
+    )
+    labels = Labels([LabeledFrame(video, 0, instances=[inst])])
+    with pytest.warns(UserWarning, match=r"Point metadata .*keys: tag, vis_p"):
+        analysis_h5.write_labels(labels, tmp_path / "out.h5", video=0)

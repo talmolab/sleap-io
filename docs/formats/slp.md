@@ -474,8 +474,9 @@ To draw a pose on a preview, scale its coordinates by `width / orig_width` and
 
 **Writing.** The `preview` option of [`save_slp`][sleap_io.save_slp] controls
 the group: `"auto"` (the default) keeps previews the labels already hold and
-otherwise stores one frame only if a local, non-embedded video already has an
-open reader, so a save never opens a video just for a preview; `.pkg.slp` files,
+otherwise stores one frame only if a local, non-embedded video has been read
+(its reader is open, or its shape was read from the file), so a save never opens
+an untouched video just for a preview; `.pkg.slp` files,
 whose frames are embedded, get none. `True` captures one frame, an integer `n`
 captures up to `n`, and `False` or `0` writes no group. Frames are chosen from
 frames with user instances first, then other annotated frames, then frame 0,
@@ -1538,7 +1539,8 @@ each key is stored as a column of its table:
   aren't written.
 * Readers ignore members of `metadata/` that aren't a group with a 1-D `values`
   dataset of one of these kinds. String values may also be stored as fixed-length
-  strings.
+  strings, and boolean values as integers (sleap-io.js writes `uint8`) when the
+  `values` dataset has the string attribute `kind = "bool"`.
 * Lazy-loaded labels keep the point, predicted point, instance and frame metadata
   columns beside the raw tables, so lazy saves write them back unchanged. Boxes
   are read into objects even by lazy loads, so their metadata travels with them.
