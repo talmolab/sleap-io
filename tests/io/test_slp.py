@@ -7,6 +7,7 @@ import shutil
 import sys
 import warnings
 import zlib
+from contextvars import copy_context
 from pathlib import Path
 from unittest import mock
 
@@ -44,7 +45,9 @@ from sleap_io import (
     save_slp,
     set_default_image_plugin,
 )
+from sleap_io.io._slp_inspect import _inspect_record_metadata_from_hdf5
 from sleap_io.io.slp import (
+    _SAVE_METADATA_KINDS,
     LEGACY_INSTANCE_DTYPE,
     LI_DTYPE,
     METADATA_ATTR_SIZE_LIMIT,
@@ -16581,3 +16584,95 @@ def test_point_metadata_reads_columns_from_other_writers(tmp_path, lazy):
     assert second.point_metadata["u64"].dtype == np.int64
     assert first.point_metadata["nan"].tolist() == [0.5, 1.5, 2.5]
     assert "nan" not in second.point_metadata
+
+
+class _CountingLabels(Labels):
+    """Labels that count `check_metadata` calls."""
+
+    n_checks = 0
+
+    def check_metadata(self):
+        """Count the call, then check as usual."""
+        type(self).n_checks += 1
+        return super().check_metadata()
+
+
+def test_save_checks_metadata_kinds_once(tmp_path):
+    """A save checks metadata kinds once for the layout, the checks and the write."""
+    labels = _labels_with_point_metadata()
+    counting = _CountingLabels(
+        labels.labeled_frames, videos=labels.videos, skeletons=labels.skeletons
+    )
+    with pytest.warns(SlpLayoutWarning):
+        save_slp(counting, str(tmp_path / "once.slp"))
+    assert _CountingLabels.n_checks == 1
+    loaded = load_slp(str(tmp_path / "once.slp")).labeled_frames[0].instances[0]
+    assert loaded.point_metadata["in_crop"].tolist() == [True, True, False]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_context_copied_during_a_save_does_not_keep_the_labels(tmp_path, fails):
+    """Asyncio copies the context for each timer of a request, and keeps it after.
+
+    If a copy held the labels, their open HDF5 files would be freed on the event loop's
+    thread, which waits forever for h5py's lock while a remote file is being read.
+    """
+    copies = []
+
+    class CopyingLabels(Labels):
+        def check_metadata(self):
+            copies.append(copy_context())
+            if fails:
+                raise ValueError("stopped")
+            return super().check_metadata()
+
+    labels = _labels_with_point_metadata()
+    labels = CopyingLabels(
+        labels.labeled_frames, videos=labels.videos, skeletons=labels.skeletons
+    )
+    with pytest.raises(ValueError) if fails else pytest.warns(SlpLayoutWarning):
+        save_slp(labels, str(tmp_path / "a.slp"))
+    assert len(copies) == 1
+    assert copies[0][_SAVE_METADATA_KINDS] == {}
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_metadata_uint8_with_bool_kind_reads_as_bool(tmp_path, lazy):
+    """`uint8` columns marked `kind = "bool"` (as sleap-io.js writes) read as bools."""
+    skel = Skeleton(["a", "b"])
+    xy = np.array([[1.0, 2.0], [3.0, 4.0]])
+    user = Instance.from_numpy(xy, skel, point_metadata={"flag": [True, False]})
+    user.metadata["flag"] = True
+    pred = PredictedInstance.from_numpy(
+        xy, skel, point_scores=np.ones(2), point_metadata={"flag": [False, True]}
+    )
+    pred.metadata["count"] = 3  # Integers without the attribute stay integers.
+    box = UserBoundingBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0, metadata={"flag": True})
+    lf = LabeledFrame(
+        Video("v.mp4", open_backend=False), 0, instances=[user, pred], bboxes=[box]
+    )
+    lf.metadata["flag"] = False
+    path = tmp_path / "js_bools.slp"
+    save_slp(Labels([lf]), str(path), slp_version="v3")
+    with h5py.File(path, "r+") as f:
+        for table in ("points", "pred_points", "instances", "frames", "bboxes"):
+            grp = f[f"{table}/metadata/flag"]
+            values = grp["values"][()].astype(np.uint8)
+            del grp["values"]
+            grp.create_dataset("values", data=values)
+            grp["values"].attrs.create("kind", np.bytes_("bool"), dtype="S4")
+
+    loaded = load_slp(str(path), lazy=lazy)
+    lf = loaded.labeled_frames[0]
+    user, pred = lf.instances
+    assert user.point_metadata["flag"].tolist() == [True, False]
+    assert pred.point_metadata["flag"].tolist() == [False, True]
+    assert user.point_metadata["flag"].dtype == bool
+    assert user.metadata["flag"] is True
+    assert pred.metadata == {"count": 3}
+    assert lf.metadata["flag"] is False
+    assert lf.bboxes[0].metadata["flag"] is True
+    with h5py.File(path, "r") as f:
+        kinds = _inspect_record_metadata_from_hdf5(f)
+    assert kinds["instances"] == {"flag": "bool", "count": "int"}
+    assert kinds["points"] == {"flag": "bool"}

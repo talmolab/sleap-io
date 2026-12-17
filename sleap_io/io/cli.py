@@ -32,6 +32,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from sleap_io.codecs.dictionary import _serialize_point_metadata
 from sleap_io.io import main as io_main
 from sleap_io.io._remote import _is_url, _mask_url_credentials_deep, _redact_url
 from sleap_io.io.video_reading import HDF5Video
@@ -2240,6 +2241,12 @@ def _print_labeled_frame(labels: Labels, frame_idx: int) -> None:
         if inst.metadata:
             inst_meta = ", ".join(f"{k}={v!r}" for k, v in inst.metadata.items())
             console.print(f"    [dim]Metadata:[/] {inst_meta}")
+        if inst.point_metadata:
+            pt_meta = ", ".join(
+                f"{k}={v!r}"
+                for k, v in _serialize_point_metadata(inst.point_metadata).items()
+            )
+            console.print(f"    [dim]Point metadata:[/] {pt_meta}")
 
         # Points as copyable Python list (occluded estimates marked with *)
         pts_raw = inst.numpy(invisible_as_nan=False)
@@ -2473,6 +2480,8 @@ def _build_instance_dict(inst: Instance, index: int) -> dict:
         d["points_with_occluded"] = points_with_occluded
     if inst.metadata:
         d["metadata"] = dict(inst.metadata)
+    if inst.point_metadata:
+        d["point_metadata"] = _serialize_point_metadata(inst.point_metadata)
     if is_predicted:
         d["score"] = inst.score
     return d

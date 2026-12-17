@@ -2364,3 +2364,27 @@ def test_from_numpy_copies_point_metadata(cls):
     inst.point_metadata["k"][0] = 10
     assert inst.point_metadata["k"].tolist() == [10, 1]
     assert source.point_metadata == PointMetadata({"k": [1, 2]})
+
+
+def test_point_metadata_rebinds_when_points_replaced():
+    """Replacing `points` checks later columns against the new point count."""
+    skel = Skeleton(["a", "b"])
+    inst = Instance.from_numpy(np.ones((2, 2)), skel, point_metadata={"k": [1, 2]})
+    assert inst.point_metadata.n_points == 2
+    skel.add_node("c")
+    inst.points = Instance.from_numpy(np.ones((3, 2)), skel).points
+    inst.point_metadata["new"] = [1, 2, 3]
+    with pytest.raises(ValueError, match="must match"):
+        inst.point_metadata["bad"] = [1, 2]
+    # Columns of the old length are kept, for the save to refuse.
+    assert inst.point_metadata["k"].tolist() == [1, 2]
+
+
+def test_empty_point_metadata_is_bound_to_skeleton():
+    """An instance without point metadata still checks the length of new columns."""
+    inst = PredictedInstance.from_numpy(
+        np.ones((3, 2)), Skeleton(["a", "b", "c"]), point_scores=np.ones(3)
+    )
+    assert inst.point_metadata == {} and inst.point_metadata.n_points == 3
+    with pytest.raises(ValueError, match="must match"):
+        inst.point_metadata["k"] = [1, 2]

@@ -899,6 +899,25 @@ def _on_setattr_point_metadata(
     return to_point_metadata(value, n_points=len(instance.points))
 
 
+def _on_setattr_points(instance: "Instance", attribute: attrs.Attribute, value: Any):
+    """Rebind `point_metadata` to the new point count when `points` is replaced.
+
+    Columns of the old length are kept, so a save still refuses them, but columns
+    set afterwards are checked against the new number of points.
+    """
+    point_metadata = getattr(instance, "point_metadata", None)
+    if point_metadata is not None and point_metadata.n_points not in (
+        None,
+        len(value),
+    ):
+        object.__setattr__(
+            instance,
+            "point_metadata",
+            PointMetadata._from_validated(dict(point_metadata), n_points=len(value)),
+        )
+    return value
+
+
 @attrs.define(auto_attribs=True, slots=True, eq=False)
 class Instance:
     """This class represents a ground truth instance such as an animal.
@@ -963,7 +982,9 @@ class Instance:
             `sleap_io.model.record_metadata`. Empty by default.
     """
 
-    points: PointsArray = attrs.field(eq=attrs.cmp_using(eq=np.array_equal))
+    points: PointsArray = attrs.field(
+        eq=attrs.cmp_using(eq=np.array_equal), on_setattr=_on_setattr_points
+    )
     skeleton: Skeleton
     track: Track | None = None
     tracking_score: float | None = None
@@ -1158,7 +1179,12 @@ class Instance:
 
     def _bind_point_metadata(self) -> None:
         """Validate `point_metadata` lengths against `self.points` and bind it."""
-        bound = to_point_metadata(self.point_metadata, n_points=len(self.points))
+        point_metadata = self.point_metadata
+        if not point_metadata and point_metadata.n_points is None:
+            # Fast path for the usual empty mapping: nothing to validate.
+            point_metadata._n_points = len(self.points)
+            return
+        bound = to_point_metadata(point_metadata, n_points=len(self.points))
         object.__setattr__(self, "point_metadata", bound)
 
     def _upgrade_points(self):
@@ -2041,7 +2067,9 @@ class PredictedInstance(Instance):
             skeleton nodes (see `Instance.point_metadata`).
     """
 
-    points: PredictedPointsArray = attrs.field(eq=attrs.cmp_using(eq=np.array_equal))
+    points: PredictedPointsArray = attrs.field(
+        eq=attrs.cmp_using(eq=np.array_equal), on_setattr=_on_setattr_points
+    )
     skeleton: Skeleton
     score: float = 0.0
     track: Track | None = None

@@ -1539,7 +1539,8 @@ each key is stored as a column of its table:
   aren't written.
 * Readers ignore members of `metadata/` that aren't a group with a 1-D `values`
   dataset of one of these kinds. String values may also be stored as fixed-length
-  strings.
+  strings, and boolean values as integers (sleap-io.js writes `uint8`) when the
+  `values` dataset has the string attribute `kind = "bool"`.
 * Lazy-loaded labels keep the point, predicted point, instance and frame metadata
   columns beside the raw tables, so lazy saves write them back unchanged. Boxes
   are read into objects even by lazy loads, so their metadata travels with them.

@@ -11,7 +11,7 @@ The SLEAP Analysis HDF5 format is a portable, **zero-dependency bridge format** 
 Analysis HDF5 files are **presence-guarded**: a pose-only project produces a compact file with only the core pose arrays, while SLP 3.0 projects seamlessly include any populated modalities:
 
 - **Pose coordinates & states** (`tracks`, `track_occupancy`, `point_states`, `point_labeled`, optional `point_verified`, `instance_is_predicted`, and optional confidence scores)
-- **Negative frames & per-record metadata** (`frame_is_negative`, `/frame_metadata`, `/instance_metadata`, `/bboxes/metadata`)
+- **Negative frames & per-record metadata** (`frame_is_negative`, `/frame_metadata`, `/instance_metadata`, `/bboxes/metadata`). Per-point `point_metadata` isn't stored: saving instances that have it warns, naming the keys, and drops it.
 - **Identities & categories** (`identity_names`/`identity_metadata`, `category_names`/`category_metadata`, plus dense pose-aligned index & score arrays)
 - **Standalone detections** (`/centroids`, `/bboxes`, `/rois` as GeoJSON, `/masks` as plain `uint8` rasters + optional score maps, `/label_images` as plain `int32` rasters + objects + optional score maps)
 - **Temporal events** (`/event_types`, `/events` with optional framewise `float32` score traces)

@@ -116,6 +116,7 @@ Example:
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -2777,6 +2778,15 @@ def write_labels(
         instance_md_cols = _build_grid_metadata(
             pose.occupancy.shape, inst_slot_records, "instances"
         )
+        point_md_keys = sorted(
+            {k for inst in pose.slot_instances.values() for k in inst.point_metadata}
+        )
+        if point_md_keys:
+            warnings.warn(
+                "Point metadata can't be stored in analysis HDF5 files and was not "
+                f"saved (keys: {', '.join(point_md_keys)}).",
+                stacklevel=2,
+            )
 
     bbox_md_cols: dict[str, tuple[str, np.ndarray, np.ndarray | None]] = {}
     if exported_bboxes:
