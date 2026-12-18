@@ -3899,7 +3899,7 @@ def _category_link_rows_for_owner(
 
 def _category_link_rows_from_store(
     store: "LazyDataStore",
-    index: list[int] | None = None,
+    index: list[int],
 ) -> list[tuple[int, int, int, float]]:
     """Build ``/categories/links`` rows from a lazy store without materializing.
 
@@ -3912,8 +3912,8 @@ def _category_link_rows_from_store(
     Args:
         store: The `LazyDataStore` backing a lazy `Labels`.
         index: For each entry of ``store.categories``, its index in the catalog
-            being written (see `_collapse_categories`). `None` writes the store's
-            own indices.
+            being written (see `_collapse_categories`). A link that points
+            outside ``store.categories`` is written as it is.
 
     Returns:
         A list of ``(owner_type, owner_id, category_idx, category_score)`` tuples
@@ -3922,7 +3922,7 @@ def _category_link_rows_from_store(
     rows = []
     for instance_id in sorted(store._instance_categories):
         category_idx, score = store._instance_categories[instance_id]
-        if index is not None and 0 <= category_idx < len(index):
+        if 0 <= category_idx < len(index):
             category_idx = index[category_idx]
         rows.append(
             (

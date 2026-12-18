@@ -62,6 +62,7 @@ from sleap_io.io.slp import (
     ExportCancelled,
     LabelImageWriter,
     SlpLayoutWarning,
+    _category_link_rows_from_store,
     _check_format_id,
     _collapse_categories,
     _copy_video_group,
@@ -2248,6 +2249,48 @@ def test_lazy_save_collapses_store_categories(tmp_path):
     names, link_idx, _ = _stored_categories(out)
     assert names == ["body"]
     assert link_idx.tolist() == [0] * 16
+
+
+def test_category_link_rows_from_store_keep_links_outside_the_catalog(tmp_path):
+    """A store link that points outside the catalog is written as it is."""
+    path = str(tmp_path / "labels.slp")
+    save_slp(_labels_with_string_categories(), path)
+    store = load_slp(path, lazy=True)._lazy_store
+    store._instance_categories[0] = (7, 0.5)
+    store._instance_categories[1] = (0, None)
+
+    rows = _category_link_rows_from_store(store, [3])
+
+    assert [row[:3] for row in rows] == [
+        (OWNER_INSTANCE, 0, 7),
+        (OWNER_INSTANCE, 1, 3),
+        (OWNER_INSTANCE, 2, 3),
+    ]
+    assert rows[0][3] == 0.5 and np.isnan(rows[1][3])
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_read_repeated_category_catalog_without_links(tmp_path, lazy):
+    """Repeated entries of a catalog that no detection links to collapse too."""
+    video = Video(filename="test.mp4")
+    labels = Labels(
+        [LabeledFrame(video=video, frame_idx=0)],
+        categories=[Category(name="fly"), Category(name="mouse")],
+    )
+    path = str(tmp_path / "catalog_only.slp")
+    save_slp(labels, path)
+    with h5py.File(path, "r+") as f:
+        assert "links" not in f["categories"]
+        del f["categories/name"]
+        f["categories"].create_dataset(
+            "name",
+            data=["fly", "mouse", "fly"],
+            dtype=h5py.string_dtype(encoding="utf-8"),
+        )
+
+    loaded = load_slp(path, lazy=lazy)
+
+    assert [c.name for c in loaded.categories] == ["fly", "mouse"]
 
 
 @pytest.mark.parametrize("lazy", [False, True])
