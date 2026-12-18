@@ -169,6 +169,39 @@ detection is which class) while skipping the large appearance vectors — the sa
 identity embeddings. See [Formats → SLP](../formats/slp.md#categories) and
 [Embeddings](embedding.md).
 
+### Equal categories share one catalog entry
+
+A detection given its category as a string gets a `Category` object of its own, so
+`Labels.categories` can hold many objects that are equal by `name` and `metadata`. On save, those
+are written as **one** catalog entry that all of their detections link to, and on load the
+detections share one `Category` object. Categories that differ in `metadata` stay separate, even
+with the same `name`. Saving leaves the objects in memory as they are.
+
+```pycon
+>>> import os
+>>> import tempfile
+>>> import sleap_io as sio
+>>> video = sio.Video(filename="clip.mp4", open_backend=False)
+>>> boxes = [
+...     sio.UserBoundingBox(x1=0, y1=0, x2=10 + i, y2=10, category="mouse")
+...     for i in range(3)
+... ]
+>>> labels = sio.Labels([sio.LabeledFrame(video=video, frame_idx=0, bboxes=boxes)])
+>>> print(len(labels.categories))  # one object per box
+3
+>>> path = os.path.join(tempfile.mkdtemp(), "boxes.slp")
+>>> sio.save_slp(labels, path)
+>>> loaded = sio.load_slp(path)
+>>> print(loaded.categories)
+[Category(name="mouse")]
+>>> print(all(box.category is loaded.categories[0] for box in loaded[0].bboxes))
+True
+
+```
+
+Files written before this (one catalog entry per detection) load the same way: identical entries
+become one `Category`.
+
 ## Merging: deduping the catalog
 
 When merging files, the category catalog is deduped by a [`CategoryMatcher`][sleap_io.Labels.merge]
