@@ -98,6 +98,15 @@ From 0.10.0a3, a format 3.0 file stores its skeletons in a `/skeletons_json` dat
 - **Asking about a video no longer leaves its decoder open.** `len(video)`, `video.shape`, `video.fps` and `repr(video)` close the reader they had to open, so going through the videos of a large project no longer holds a decoder, with its threads and buffers, per video. Reading frames keeps the reader open as before, and videos at a URL keep theirs. `labels.close_videos()` closes the readers of every video of a project while keeping the videos usable. See [Open readers and decoder threads](model/video.md#open-readers-and-decoder-threads).
 - **Decoder threads can be set.** `sio.set_default_decoder_threads(n)` sets how many threads each reader opened afterwards by the `opencv` and `pyav` plugins decodes with, and `decoder_threads=n` (`load_video`, `Video.from_filename`) sets it for one video. Fewer threads per video save memory when many videos are open at once.
 
+## Changes since 0.10.0a4
+
+- **Equal categories are one catalog entry in SLP files.** A detection given its category as a string (`category="mouse"`) gets a `Category` object of its own, and earlier versions stored one catalog entry per object, so a file of N boxes of one class held N entries with the same name. A save now writes categories that are equal by both `name` and `metadata` as one entry that all of their detections link to. Loading does the same for files already written the old way: `labels.categories` holds each such category once, and the detections share that one object. Three things to check:
+    - **`len(labels.categories)` can be smaller after loading** a file whose catalog repeated entries, and smaller after a save and reload than it was in memory. Saving does not change the objects in memory.
+    - **Detections that had separate but equal `Category` objects share one after loading,** so changing its `name` or `metadata` changes it for all of them.
+    - **Two categories with the same name are kept apart only if their metadata differs.** If you rely on two categories that are equal in both, give one of them a metadata entry.
+
+    Older versions read the files this one writes. See [Categories](formats/slp.md#categories).
+
 ## Python and PyAV
 
 - **Python 3.11 or newer.** sleap-io 0.10 no longer supports Python 3.10; the 0.9.x releases remain available for it.
