@@ -62,7 +62,9 @@ from sleap_io.io.slp import (
     ExportCancelled,
     LabelImageWriter,
     SlpLayoutWarning,
+    _category_link_rows_from_store,
     _check_format_id,
+    _collapse_categories,
     _copy_video_group,
     _create_json_rows_dataset,
     _encode_metadata_attr,
@@ -1941,6 +1943,437 @@ def test_pre_2_7_fixture_loads_with_empty_categories(slp_minimal):
     assert read_categories(slp_minimal) == []
     assert read_category_links(slp_minimal) == {}
     assert read_category_embeddings(slp_minimal) == {}
+
+
+def test_collapse_categories():
+    """Categories equal by name and metadata collapse to the first of them."""
+    plain = Category(name="fly")
+    again = Category(name="fly")
+    red = Category(name="fly", metadata={"color": "red", "cohort": "1"})
+    reordered = Category(name="fly", metadata={"cohort": "1", "color": "red"})
+    blue = Category(name="fly", metadata={"color": "blue", "cohort": "1"})
+    mouse = Category(name="mouse")
+
+    unique, index = _collapse_categories([plain, red, again, mouse, reordered, blue])
+
+    # First-seen order, and the first object of each kind is the one kept.
+    assert [id(c) for c in unique] == [id(plain), id(red), id(mouse), id(blue)]
+    assert index == [0, 1, 0, 2, 1, 3]
+    assert _collapse_categories([]) == ([], [])
+
+
+def _labels_with_string_categories(n_frames: int = 3) -> Labels:
+    """Labels whose detections were all given the category `"body"` as a string.
+
+    Each frame has an instance, a centroid, a mask, a bounding box and an ROI, and
+    there is one static ROI. Bounding boxes also carry a category score and
+    embedding.
+    """
+    skel = Skeleton(["A", "B"])
+    video = Video(filename="test.mp4")
+    mask = np.zeros((8, 8), dtype=bool)
+    mask[1:4, 1:4] = True
+    lfs = []
+    for i in range(n_frames):
+        lfs.append(
+            LabeledFrame(
+                video=video,
+                frame_idx=i,
+                instances=[
+                    Instance.from_numpy(
+                        np.array([[0, 1], [2, 3]]) + i, skel, category="body"
+                    )
+                ],
+                centroids=[UserCentroid(x=float(i), y=1.0, category="body")],
+                masks=[UserSegmentationMask.from_numpy(mask, category="body")],
+                bboxes=[
+                    PredictedBoundingBox(
+                        x1=0.0,
+                        y1=0.0,
+                        x2=10.0 + i,
+                        y2=10.0,
+                        score=0.9,
+                        category="body",
+                        category_score=0.5 + 0.1 * i,
+                        category_embedding=Embedding(np.full(4, i, dtype=np.float32)),
+                    )
+                ],
+                rois=[UserROI.from_bbox(0, 0, 5 + i, 5, video=video, category="body")],
+            )
+        )
+    static_roi = UserROI.from_bbox(0, 0, 50, 50, video=video, category="body")
+    return Labels(lfs, rois=[static_roi])
+
+
+def _detections(labels: Labels) -> list:
+    """Return every detection of labels made by `_labels_with_string_categories`.
+
+    Instances, centroids, masks and bounding boxes in frame order, then the ROIs
+    with the static one last (eager and lazy labels list it at different ends).
+    """
+    detections = [inst for lf in labels for inst in lf.instances]
+    detections.extend(labels.centroids)
+    detections.extend(labels.masks)
+    detections.extend(labels.bboxes)
+    detections.extend(sorted(labels.rois, key=lambda roi: roi.geometry.bounds[2]))
+    return detections
+
+
+def _stored_categories(path) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """Return the catalog names, link indices and link owner types of a file."""
+    with h5py.File(path, "r") as f:
+        names = [n.decode() for n in f["categories/name"][()]]
+        links = f["categories/links"]
+        if isinstance(links, h5py.Group):
+            links = _table_columns(links)
+        else:
+            links = links[()]
+        return names, links["category_idx"], links["owner_type"]
+
+
+def _repeat_category_catalog(path) -> int:
+    """Store a file's categories the way they were before they were collapsed.
+
+    Every link gets a catalog entry of its own, a copy of the one it pointed to
+    (with its metadata), as files held when each detection had been given its
+    category as a string.
+
+    Returns:
+        The number of catalog entries (and links).
+    """
+    str_dtype = h5py.string_dtype(encoding="utf-8")
+    with h5py.File(path, "r+") as f:
+        group = f["categories"]
+        names = group["name"][()]
+        links = group["links"]
+        if isinstance(links, h5py.Group):
+            stored = links["category_idx"][()]
+            links["category_idx"][...] = np.arange(len(stored))
+        else:
+            rows = links[()]
+            stored = rows["category_idx"].copy()
+            rows["category_idx"] = np.arange(len(stored))
+            links[...] = rows
+        del group["name"]
+        group.create_dataset("name", data=names[stored], dtype=str_dtype)
+        if "meta_owner" in group:
+            owners = group["meta_owner"][()]
+            keys = group["meta_key"][()]
+            vals = group["meta_val"][()]
+            new_owner, new_key, new_val = [], [], []
+            for entry, source in enumerate(stored):
+                for row in np.flatnonzero(owners == source):
+                    new_owner.append(entry)
+                    new_key.append(keys[row])
+                    new_val.append(vals[row])
+            for name in ("meta_owner", "meta_key", "meta_val"):
+                del group[name]
+            group.create_dataset("meta_owner", data=np.array(new_owner, dtype="i4"))
+            group.create_dataset("meta_key", data=new_key, dtype=str_dtype)
+            group.create_dataset("meta_val", data=new_val, dtype=str_dtype)
+        return len(stored)
+
+
+@pytest.mark.parametrize("legacy_format", [True, False])
+def test_string_categories_save_as_one_catalog_entry(tmp_path, legacy_format):
+    """Detections given the same category as a string share one catalog entry."""
+    labels = _labels_with_string_categories()
+    detections = _detections(labels)
+    assert len(detections) == 16
+    # In memory, each detection has a `Category` of its own. (The static ROI's is
+    # registered in the catalog by the save.)
+    in_memory = [d.category for d in detections]
+    assert len({id(c) for c in in_memory}) == 16
+    assert {id(c) for c in labels.categories} == {id(c) for c in in_memory[:15]}
+
+    path = str(tmp_path / "string_categories.slp")
+    save_slp(labels, path, legacy_format=legacy_format, save_embedding_vectors=True)
+
+    names, link_idx, owner_type = _stored_categories(path)
+    assert names == ["body"]
+    assert len(link_idx) == 16
+    assert set(link_idx.tolist()) == {0}
+    assert set(owner_type.tolist()) == {
+        OWNER_INSTANCE,
+        OWNER_CENTROID,
+        OWNER_MASK,
+        OWNER_BBOX,
+        OWNER_ROI,
+    }
+    # Saving collapses what is written, not the objects in memory.
+    assert {id(c) for c in labels.categories} == {id(c) for c in in_memory}
+    assert [id(d.category) for d in detections] == [id(c) for c in in_memory]
+    assert all(c.name == "body" and c.metadata == {} for c in in_memory)
+
+    loaded = load_slp(path)
+    assert len(loaded.categories) == 1
+    loaded_detections = _detections(loaded)
+    assert len(loaded_detections) == 16
+    for original, reloaded in zip(detections, loaded_detections):
+        assert type(reloaded) is type(original)
+        assert reloaded.category is loaded.categories[0]
+        assert reloaded.category.name == "body"
+        if original.category_score is None:
+            assert reloaded.category_score is None
+        else:
+            assert reloaded.category_score == pytest.approx(original.category_score)
+        if original.category_embedding is None:
+            assert reloaded.category_embedding is None
+        else:
+            assert_equal(
+                reloaded.category_embedding.vector, original.category_embedding.vector
+            )
+
+
+@pytest.mark.parametrize("legacy_format", [True, False])
+def test_categories_with_distinct_metadata_stay_separate(tmp_path, legacy_format):
+    """Only categories equal by both name and metadata share a catalog entry."""
+    categories = [
+        Category(name="fly"),
+        Category(name="fly", metadata={"color": "red", "cohort": "1"}),
+        Category(name="fly"),
+        Category(name="mouse"),
+        Category(name="fly", metadata={"cohort": "1", "color": "red"}),
+        Category(name="fly", metadata={"color": "blue", "cohort": "1"}),
+    ]
+    video = Video(filename="test.mp4")
+    bboxes = [
+        UserBoundingBox(x1=0.0, y1=0.0, x2=1.0 + i, y2=1.0, category=category)
+        for i, category in enumerate(categories)
+    ]
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, bboxes=bboxes)])
+
+    path = str(tmp_path / "metadata.slp")
+    save_slp(labels, path, legacy_format=legacy_format)
+
+    names, link_idx, _ = _stored_categories(path)
+    assert names == ["fly", "fly", "mouse", "fly"]
+    assert link_idx.tolist() == [0, 1, 0, 2, 1, 3]
+    stored = read_categories(path)
+    assert [c.metadata for c in stored] == [
+        {},
+        {"color": "red", "cohort": "1"},
+        {},
+        {"color": "blue", "cohort": "1"},
+    ]
+
+    loaded = load_slp(path)
+    assert len(loaded.categories) == 4
+    loaded_categories = [b.category for b in loaded[0].bboxes]
+    assert [c.name for c in loaded_categories] == [c.name for c in categories]
+    assert [c.metadata for c in loaded_categories] == [c.metadata for c in categories]
+    assert [loaded.categories.index(c) for c in loaded_categories] == [0, 1, 0, 2, 1, 3]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("legacy_format", [True, False])
+def test_read_repeated_category_catalog(tmp_path, legacy_format, lazy):
+    """A file with one catalog entry per detection loads with one `Category`."""
+    labels = _labels_with_string_categories()
+    for inst in labels.instances:
+        inst.category.metadata["species"] = "mouse"
+    path = str(tmp_path / "repeated.slp")
+    save_slp(labels, path, legacy_format=legacy_format, save_embedding_vectors=True)
+    names, _, _ = _stored_categories(path)
+    assert names == ["body", "body"]  # With and without metadata.
+    assert _repeat_category_catalog(path) == 16
+    names, link_idx, _ = _stored_categories(path)
+    assert names == ["body"] * 16
+    assert link_idx.tolist() == list(range(16))
+    assert len(read_categories(path)) == 16  # The catalog as stored.
+
+    loaded = load_slp(path, lazy=lazy)
+    assert loaded.is_lazy == lazy
+    assert [c.name for c in loaded.categories] == ["body", "body"]
+    assert [c.metadata for c in loaded.categories] == [{"species": "mouse"}, {}]
+    with_metadata, plain = loaded.categories
+    loaded_detections = _detections(loaded)
+    for original, reloaded in zip(_detections(labels), loaded_detections):
+        if isinstance(reloaded, Instance):
+            assert reloaded.category is with_metadata
+        else:
+            assert reloaded.category is plain
+        if original.category_score is None:
+            assert reloaded.category_score is None
+        else:
+            assert reloaded.category_score == pytest.approx(original.category_score)
+        if original.category_embedding is not None:
+            assert_equal(
+                reloaded.category_embedding.vector, original.category_embedding.vector
+            )
+    assert len(loaded_detections) == 16
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.usefixtures("v3_defaults")
+def test_save_repeated_category_catalog(tmp_path, lazy):
+    """Saving a file loaded with repeated catalog entries collapses them."""
+    labels = _labels_with_string_categories()
+    path = str(tmp_path / "repeated.slp")
+    save_slp(labels, path)
+    _repeat_category_catalog(path)
+
+    loaded = load_slp(path, lazy=lazy)
+    out = str(tmp_path / "out.slp")
+    save_slp(loaded, out)
+    assert loaded.is_lazy == lazy  # The lazy save didn't materialize.
+
+    names, link_idx, _ = _stored_categories(out)
+    assert names == ["body"]
+    assert link_idx.tolist() == [0] * 16
+    resaved = load_slp(out)
+    assert len(resaved.categories) == 1
+    for original, reloaded in zip(_detections(labels), _detections(resaved)):
+        assert reloaded.category is resaved.categories[0]
+        if original.category_score is not None:
+            assert reloaded.category_score == pytest.approx(original.category_score)
+
+
+def test_lazy_save_collapses_store_categories(tmp_path):
+    """A lazy save re-points instance links at the collapsed catalog."""
+    labels = _labels_with_string_categories()
+    path = str(tmp_path / "labels.slp")
+    save_slp(labels, path)
+    lazy = load_slp(path, lazy=True)
+    # A catalog that gained an entry equal to an existing one after loading.
+    store = lazy._lazy_store
+    store.categories.insert(0, Category(name="body"))
+    store._instance_categories = {
+        instance_id: (idx + 1, score)
+        for instance_id, (idx, score) in store._instance_categories.items()
+    }
+
+    out = str(tmp_path / "out.slp")
+    save_slp(lazy, out)
+
+    names, link_idx, _ = _stored_categories(out)
+    assert names == ["body"]
+    assert link_idx.tolist() == [0] * 16
+
+
+def test_category_link_rows_from_store_keep_links_outside_the_catalog(tmp_path):
+    """A store link that points outside the catalog is written as it is."""
+    path = str(tmp_path / "labels.slp")
+    save_slp(_labels_with_string_categories(), path)
+    store = load_slp(path, lazy=True)._lazy_store
+    store._instance_categories[0] = (7, 0.5)
+    store._instance_categories[1] = (0, None)
+
+    rows = _category_link_rows_from_store(store, [3])
+
+    assert [row[:3] for row in rows] == [
+        (OWNER_INSTANCE, 0, 7),
+        (OWNER_INSTANCE, 1, 3),
+        (OWNER_INSTANCE, 2, 3),
+    ]
+    assert rows[0][3] == 0.5 and np.isnan(rows[1][3])
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_read_repeated_category_catalog_without_links(tmp_path, lazy):
+    """Repeated entries of a catalog that no detection links to collapse too."""
+    video = Video(filename="test.mp4")
+    labels = Labels(
+        [LabeledFrame(video=video, frame_idx=0)],
+        categories=[Category(name="fly"), Category(name="mouse")],
+    )
+    path = str(tmp_path / "catalog_only.slp")
+    save_slp(labels, path)
+    with h5py.File(path, "r+") as f:
+        assert "links" not in f["categories"]
+        del f["categories/name"]
+        f["categories"].create_dataset(
+            "name",
+            data=["fly", "mouse", "fly"],
+            dtype=h5py.string_dtype(encoding="utf-8"),
+        )
+
+    loaded = load_slp(path, lazy=lazy)
+
+    assert [c.name for c in loaded.categories] == ["fly", "mouse"]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.usefixtures("v3_defaults")
+def test_unknown_link_columns_survive_collapsed_categories(tmp_path, lazy):
+    """Unknown columns of the category links are carried when entries collapse."""
+    path = str(tmp_path / "repeated.slp")
+    save_slp(_labels_with_string_categories(), path)
+    n_links = _repeat_category_catalog(path)
+    future = np.arange(n_links, dtype="i2") + 7
+    with h5py.File(path, "r+") as f:
+        f["categories/links"].create_dataset("future_x", data=future)
+
+    loaded = load_slp(path, lazy=lazy)
+    out = str(tmp_path / "out.slp")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        save_slp(loaded, out)
+
+    names, link_idx, _ = _stored_categories(out)
+    assert names == ["body"]
+    assert link_idx.tolist() == [0] * n_links
+    with h5py.File(out, "r") as f:
+        assert_equal(f["categories/links/future_x"][()], future)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_repeated_category_catalog_out_of_range_link(tmp_path, lazy):
+    """A link outside a repeated catalog stays unresolved once it is collapsed."""
+    path = str(tmp_path / "repeated.slp")
+    save_slp(_labels_with_string_categories(), path, legacy_format=True)
+    _repeat_category_catalog(path)
+    with h5py.File(path, "r+") as f:
+        rows = f["categories/links"][()]
+        # The first instance's link: past the 16 stored entries.
+        assert rows["owner_type"][0] == OWNER_INSTANCE and rows["owner_id"][0] == 0
+        rows["category_idx"][0] = 16
+        f["categories/links"][...] = rows
+
+    with pytest.warns(UserWarning, match="category_idx is not one of the 16"):
+        loaded = load_slp(path, lazy=lazy)
+
+    assert len(loaded.categories) == 1
+    instances = [inst for lf in loaded for inst in lf.instances]
+    assert instances[0].category is None
+    assert all(inst.category is loaded.categories[0] for inst in instances[1:])
+
+
+def test_instance_group_category_shares_catalog_entry(tmp_path, camera_group_345):
+    """A category bound only on an `InstanceGroup` collapses like any other."""
+    skeleton = Skeleton(["A", "B"])
+    cam1, cam2 = camera_group_345.cameras
+    inst1 = Instance({"A": [0, 1], "B": [2, 3]}, skeleton=skeleton, category="body")
+    inst2 = Instance({"A": [4, 5], "B": [6, 7]}, skeleton=skeleton, category="body")
+    ig = InstanceGroup(
+        instance_by_camera={cam1: inst1, cam2: inst2},
+        category=Category(name="body"),
+    )
+    video1 = Video(filename="cam1.mp4")
+    video2 = Video(filename="cam2.mp4")
+    lf1 = LabeledFrame(video=video1, frame_idx=0, instances=[inst1])
+    lf2 = LabeledFrame(video=video2, frame_idx=0, instances=[inst2])
+    fg = FrameGroup(
+        frame_idx=0,
+        instance_groups=[ig],
+        labeled_frame_by_camera={cam1: lf1, cam2: lf2},
+    )
+    session = RecordingSession(
+        camera_group=camera_group_345,
+        video_by_camera={cam1: video1, cam2: video2},
+        camera_by_video={video1: cam1, video2: cam2},
+        frame_group_by_frame_idx={0: fg},
+    )
+    labels = Labels([lf1, lf2], sessions=[session])
+    assert len(labels.categories) == 3
+
+    path = str(tmp_path / "session.slp")
+    save_slp(labels, path)
+
+    names, link_idx, _ = _stored_categories(path)
+    assert names == ["body"]
+    assert link_idx.tolist() == [0, 0]
+    assert len(load_slp(path).categories) == 1
 
 
 def test_make_frame_group_and_frame_group_to_dict(
@@ -14745,7 +15178,11 @@ def test_legacy_tables_round_trip_through_columns(
 
 @pytest.mark.parametrize("lazy", [False, True])
 def test_legacy_format_reproduces_2x_tables(tmp_path, slp_legacy_tables, lazy):
-    """`legacy_format=True` writes the same 2.x tables as the fixture."""
+    """`legacy_format=True` writes the same 2.x tables as the fixture.
+
+    All but its category catalog: the fixture holds two entries that are equal
+    (`female`, without metadata), which are written as one.
+    """
     out = _save(
         load_slp(slp_legacy_tables, lazy=lazy),
         tmp_path / "legacy.slp",
@@ -14770,7 +15207,13 @@ def test_legacy_format_reproduces_2x_tables(tmp_path, slp_legacy_tables, lazy):
             "label_image_score_maps",
         ]:
             assert dst[name].dtype == src[name].dtype, name
-            assert repr(dst[name][()].tolist()) == repr(src[name][()].tolist()), name
+            stored = src[name][()]
+            if name == "categories/links":
+                assert stored["category_idx"].tolist() == [0, 1, 0]
+                stored["category_idx"] = 0
+            assert repr(dst[name][()].tolist()) == repr(stored.tolist()), name
+        assert src["categories/name"][()].tolist() == [b"female", b"female"]
+        assert dst["categories/name"][()].tolist() == [b"female"]
 
 
 def _to_h5wasm_layout(path) -> None:
@@ -15127,6 +15570,9 @@ def test_unknown_remaining_columns_dropped_when_changed(tmp_path, slp_tables_3_0
     lf = labels[0]
     lf.rois.pop()
     lf.masks.reverse()
+    # Both masks link to the same category, so reordering them leaves the link
+    # rows as they were; removing a link doesn't.
+    lf.masks[0].category = None
     lf.label_images[0].objects.pop(2)
     lf.instances[1].identity = None
     out = str(tmp_path / "out.slp")
@@ -15138,7 +15584,7 @@ def test_unknown_remaining_columns_dropped_when_changed(tmp_path, slp_tables_3_0
         "masks",
         "label_images/objects",
         "identity/links",
-        "categories/links",  # Mask link rows follow the reordered masks.
+        "categories/links",
     ):
         assert f"future_x of /{table} were not saved" in messages
     assert "records changed since the file was loaded" in messages

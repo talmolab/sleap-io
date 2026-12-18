@@ -2811,6 +2811,118 @@ def read_categories(
     return [Category(name=name, metadata=meta) for name, meta in zip(names, metadata)]
 
 
+def _category_key(category: Category) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Return what a `Category` is stored as: its name and its metadata.
+
+    Two categories with the same key are the same catalog entry on disk (see
+    `_collapse_categories`). Metadata is compared as written, i.e. as strings and
+    regardless of key order.
+    """
+    return (
+        category.name,
+        tuple(sorted((str(k), str(v)) for k, v in category.metadata.items())),
+    )
+
+
+def _collapse_categories(
+    categories: list[Category],
+) -> tuple[list[Category], list[int]]:
+    """Merge the categories that are equal by name and metadata.
+
+    `Category` objects compare by identity, so a catalog can hold many objects that
+    are stored identically: a detection given its category as a string gets a new
+    `Category` of its own (see `to_category`), which made a file of N boxes named
+    ``"body"`` store N catalog entries. This is the rule that both the writer and
+    the reader use to store and load such categories as one entry.
+
+    Categories that differ in metadata stay separate, including ones that share a
+    name.
+
+    Args:
+        categories: A category catalog.
+
+    Returns:
+        A tuple ``(unique, index)``. ``unique`` holds the first category of every
+        distinct name and metadata, in first-seen order. ``index[i]`` is the
+        position in ``unique`` of the entry that ``categories[i]`` collapses to.
+    """
+    unique: list[Category] = []
+    index: list[int] = []
+    positions: dict[tuple, int] = {}
+    for category in categories:
+        key = _category_key(category)
+        position = positions.get(key)
+        if position is None:
+            position = positions[key] = len(unique)
+            unique.append(category)
+        index.append(position)
+    return unique, index
+
+
+def _category_write_index(categories: list[Category]) -> dict[int, int]:
+    """Map each category's object id to the catalog index it is written at.
+
+    The index is into the collapsed catalog that `write_categories` stores (see
+    `_collapse_categories`), so the categories that are equal by name and metadata
+    all map to the same entry.
+
+    Args:
+        categories: The category catalog, as passed to `write_categories`.
+
+    Returns:
+        A dict mapping ``id(category)`` to an index into the written catalog.
+    """
+    _, index = _collapse_categories(categories)
+    return {id(category): idx for category, idx in zip(categories, index)}
+
+
+def _collapse_category_catalog(
+    categories: list[Category],
+    links: dict[int, dict[int, tuple[int, float | None]]],
+    carry_tables: dict | None = None,
+) -> list[Category]:
+    """Merge identical entries of a catalog read from a file, re-pointing its links.
+
+    Files written before the writer collapsed its catalog (see
+    `_collapse_categories`) can hold one entry per detection. Loading them as they
+    are makes one `Category` object per detection; this makes the detections
+    linked to identical entries share one object instead.
+
+    Args:
+        categories: The catalog as stored, from `read_categories`.
+        links: The links as stored, from `read_category_links`. Changed in place
+            to index the returned catalog. A link pointing outside the stored
+            catalog is left as it is, and so still points outside the returned one.
+        carry_tables: The ``_carry`` dict that `read_category_links` filled, if
+            any. Unknown link columns are carried by the values of their rows (see
+            `_link_keys`), so their catalog indices are re-pointed as well.
+
+    Returns:
+        The catalog without repeated entries. This is ``categories`` itself, with
+        ``links`` and ``carry_tables`` untouched, if no two entries are equal.
+    """
+    unique, index = _collapse_categories(categories)
+    if len(unique) == len(categories):
+        return categories
+    n_stored = len(index)
+    for owner_type, owner_links in links.items():
+        links[owner_type] = {
+            owner_id: (index[idx] if 0 <= idx < n_stored else idx, score)
+            for owner_id, (idx, score) in owner_links.items()
+        }
+    if carry_tables is not None and "categories/links" in carry_tables:
+        rows, base, _ = carry_tables["categories/links"]
+        carry_tables["categories/links"] = (
+            rows,
+            base,
+            lambda: [
+                (owner_type, owner_id, index[idx] if 0 <= idx < n_stored else idx)
+                for owner_type, owner_id, idx in _link_keys(rows)
+            ],
+        )
+    return unique
+
+
 def write_categories(labels_path: str, categories: list[Category]) -> None:
     """Write the category catalog to a SLEAP labels file.
 
@@ -2820,6 +2932,10 @@ def write_categories(labels_path: str, categories: list[Category]) -> None:
     (``meta_owner`` / ``meta_key`` / ``meta_val``). A fully self-contained mirror
     of `write_identities`. No-op if there are no categories.
 
+    Categories that are equal by name and metadata are written as one entry, at
+    the position of the first of them (see `_collapse_categories`). The link
+    writers index this collapsed catalog (see `_category_write_index`).
+
     Args:
         labels_path: A string path to the SLEAP labels file.
         categories: A list of `Category` objects to store, in catalog order.
@@ -2827,6 +2943,7 @@ def write_categories(labels_path: str, categories: list[Category]) -> None:
     if not categories:
         return
 
+    categories, _ = _collapse_categories(categories)
     str_dtype = h5py.string_dtype(encoding="utf-8")
     names = np.array([cat.name for cat in categories], dtype=object)
 
@@ -3684,7 +3801,9 @@ def write_category_links(
     `write_rois` (each enumeration order over frames then the modality; ROIs append
     static ROIs after frame ROIs), so the link is resolved by joining on that id at
     read time. Category is resolved to a catalog index by object identity (a single
-    ``id()``-keyed lookup), so the pass stays O(number of detections).
+    ``id()``-keyed lookup), so the pass stays O(number of detections). The index
+    is into the catalog as `write_categories` stores it, where the categories that
+    are equal by name and metadata are one entry (see `_category_write_index`).
 
     Args:
         labels_path: A string path to the SLEAP labels file.
@@ -3697,7 +3816,7 @@ def write_category_links(
     if not labels.categories:
         return
 
-    id_to_idx = {id(cat): i for i, cat in enumerate(labels.categories)}
+    id_to_idx = _category_write_index(labels.categories)
     rows = []
     instance_id = 0
     masks: list = []
@@ -3780,6 +3899,7 @@ def _category_link_rows_for_owner(
 
 def _category_link_rows_from_store(
     store: "LazyDataStore",
+    index: list[int],
 ) -> list[tuple[int, int, int, float]]:
     """Build ``/categories/links`` rows from a lazy store without materializing.
 
@@ -3791,6 +3911,9 @@ def _category_link_rows_from_store(
 
     Args:
         store: The `LazyDataStore` backing a lazy `Labels`.
+        index: For each entry of ``store.categories``, its index in the catalog
+            being written (see `_collapse_categories`). A link that points
+            outside ``store.categories`` is written as it is.
 
     Returns:
         A list of ``(owner_type, owner_id, category_idx, category_score)`` tuples
@@ -3799,6 +3922,8 @@ def _category_link_rows_from_store(
     rows = []
     for instance_id in sorted(store._instance_categories):
         category_idx, score = store._instance_categories[instance_id]
+        if 0 <= category_idx < len(index):
+            category_idx = index[category_idx]
         rows.append(
             (
                 OWNER_INSTANCE,
@@ -9407,6 +9532,8 @@ def _read_labels_lazy_from_open_file(
     roi_identity_map = identity_links.get(OWNER_ROI, {})
     # Category links (SLP 2.7+): same owner-keyed split as identity links.
     category_links = read_category_links(labels_path, _hdf5_file=f, _carry=carry_tables)
+    # Catalog entries equal by name and metadata load as one shared `Category`.
+    categories = _collapse_category_catalog(categories, category_links, carry_tables)
     _remap_instance_owners(tables.instance_id_map, [category_links], [])
     instance_categories = category_links.get(OWNER_INSTANCE, {})
     mask_category_map = category_links.get(OWNER_MASK, {})
@@ -12313,6 +12440,8 @@ def _read_labels_from_open_file(
     # Attach category links (SLP format 2.7+). Self-contained mirror of the identity
     # links above; absent /categories group -> empty mappings and a no-op.
     category_links = read_category_links(labels_path, _hdf5_file=f, _carry=carry_tables)
+    # Catalog entries equal by name and metadata load as one shared `Category`.
+    categories = _collapse_category_catalog(categories, category_links, carry_tables)
     _remap_instance_owners(tables.instance_id_map, [category_links], [])
     instance_category_map = category_links.get(OWNER_INSTANCE, {})
     mask_category_map = category_links.get(OWNER_MASK, {})
@@ -13985,9 +14114,12 @@ def _write_lazy_tables(
     _write_identity_link_rows(labels_path, identity_rows, **table_kwargs)
     # Class/category catalog + per-detection category links (SLP 2.7+). Self-
     # contained mirror of the identity block above, driven by the store dicts.
+    # Categories equal by name and metadata are one catalog entry (see
+    # `_collapse_categories`), so the store's indices are re-pointed to match.
     write_categories(labels_path, lazy_store.categories)
-    cat_id_to_idx = {id(cat): i for i, cat in enumerate(lazy_store.categories)}
-    category_rows = _category_link_rows_from_store(lazy_store)
+    _, category_index = _collapse_categories(lazy_store.categories)
+    cat_id_to_idx = _category_write_index(lazy_store.categories)
+    category_rows = _category_link_rows_from_store(lazy_store, category_index)
     category_rows.extend(
         _category_link_rows_for_owner(lazy_masks, cat_id_to_idx, OWNER_MASK)
     )
@@ -14595,6 +14727,10 @@ def _write_eager_tables(
     # (object-identity deduped), mirroring _collect_identities, then persist the
     # /categories catalog + per-detection links (SLP 2.7+). Additive: omitted
     # entirely when there are no categories (files stay byte-identical).
+    # `labels.categories` can hold many objects that are equal by name and
+    # metadata (one per detection given its category as a string); they are
+    # written as one catalog entry (see `_collapse_categories`), and
+    # `labels.categories` itself is left as it is.
     labels._collect_categories()
     write_categories(labels_path, labels.categories)
     write_category_links(labels_path, labels, **table_kwargs)

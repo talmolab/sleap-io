@@ -864,6 +864,8 @@ The `name` dataset holds one variable-length UTF-8 string per category, in catal
 f["/categories/name"][:]  # ["female_fly", "male_fly"]
 ```
 
+Categories that are equal by both `name` and metadata are stored as **one** entry, at the position of the first of them, and every detection that carries any of them links to it. `Category` objects compare by identity, and a detection given its category as a string gets an object of its own, so without this a file of N boxes named `"body"` would store N entries. Categories that differ in metadata stay separate entries, including ones that share a `name`. Readers apply the same rule to files that do hold repeated entries (written by earlier versions of sleap-io): identical entries load as one `Category` object, in first-seen order.
+
 ### Metadata (`/categories/meta_owner`, `/categories/meta_key`, `/categories/meta_val`)
 
 Free-form per-category metadata is stored as an entity-attribute-value (EAV) table, exactly like `/identity`: three parallel datasets with one row per `(category, key, value)` triple.
