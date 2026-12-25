@@ -77,6 +77,15 @@ jobs:
       run: |
         uv run ruff format --check sleap_io tests
 
+    - name: Check that the wheel only installs sleap_io
+      run: |
+        uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+        TOP_LEVEL=$(unzip -Z1 "$RUNNER_TEMP"/dist/*.whl | cut -d/ -f1 | sort -u | grep -v '\.dist-info$')
+        if [[ "$TOP_LEVEL" != "sleap_io" ]]; then
+          echo "::error::The wheel should only install sleap_io, but installs:" $TOP_LEVEL
+          exit 1
+        fi
+
   # Tests with pytest
   tests:
     needs: changes
