@@ -101,7 +101,9 @@ sio = "sleap_io.io.cli:cli"
 sleap-io = "sleap_io.io.cli:cli"
 
 [tool.setuptools.packages.find]
-exclude = ["site"]
+# Only ship the library: without this, `tests`, `scripts` and `hooks` are installed as
+# top-level packages too.
+include = ["sleap_io*"]
 
 [tool.ruff]
 line-length = 88
