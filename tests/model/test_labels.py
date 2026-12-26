@@ -20,6 +20,7 @@ from sleap_io import (
     Instance,
     InstanceGroup,
     LabeledFrame,
+    PointState,
     PredictedEvent,
     PredictedInstance,
     RecordingSession,
@@ -1928,6 +1929,55 @@ def test_labels_rename_nodes(slp_real_data):
         labels.rename_nodes({"A": "a", "B": "b"})
     labels.rename_nodes({"A": "a", "B": "b"}, skeleton=labels.skeletons[1])
     assert labels.skeletons[1].node_names == ["a", "b"]
+
+
+def test_labels_rename_nodes_after_add_node(slp_real_data):
+    """Instances get a point for a node added before the rename (#595)."""
+    labels = load_slp(slp_real_data)
+    before = [inst.numpy() for inst in labels.instances]
+    assert {type(inst) for inst in labels.instances} == {Instance, PredictedInstance}
+
+    labels.skeleton.add_node("new_part")
+    labels.rename_nodes({"new_part": "tail", "head": "front"})
+
+    assert labels.skeleton.node_names == ["front", "abdomen", "tail"]
+    for inst, points in zip(labels.instances, before, strict=True):
+        assert inst.points["name"].tolist() == ["front", "abdomen", "tail"]
+        assert_equal(inst.numpy(), np.vstack([points, [np.nan, np.nan]]))
+        assert inst.point_states[2] == PointState.ABSENT
+
+
+def test_labels_rename_nodes_after_add_node_other_skeleton():
+    """Only instances of the renamed skeleton are updated."""
+    skel, other = Skeleton(["a"]), Skeleton(["x"])
+    insts = [Instance.from_numpy(np.ones((1, 2)), skeleton=s) for s in (skel, other)]
+    video = Video("video.mp4", open_backend=False)
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=insts)])
+
+    skel.add_node("b")
+    other.add_node("b")
+    labels.rename_nodes({"b": "c"}, skeleton=skel)
+
+    assert insts[0].points["name"].tolist() == ["a", "c"]
+    assert insts[1].points["name"].tolist() == ["x"]
+
+
+def test_labels_rename_nodes_refuses_to_drop_points():
+    """A point whose node was removed is not dropped, and nothing is renamed."""
+    skel = Skeleton(["a", "b", "c"])
+    inst = Instance.from_numpy(np.arange(6).reshape(3, 2), skeleton=skel)
+    video = Video("video.mp4", open_backend=False)
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=[inst])])
+
+    skel.remove_node("b")
+    with pytest.raises(ValueError, match=r"none named \['b'\]"):
+        labels.rename_nodes({"a": "x"})
+    assert skel.node_names == ["a", "c"]
+    assert inst.points["name"].tolist() == ["a", "b", "c"]
+
+    inst.update_skeleton()
+    labels.rename_nodes({"a": "x"})
+    assert_equal(inst.numpy(), [[0, 1], [4, 5]])
 
 
 def test_labels_remove_nodes(slp_real_data):

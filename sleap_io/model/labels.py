@@ -2892,12 +2892,16 @@ class Labels:
 
         Raises:
             ValueError: If the new node names exist in the skeleton, if the old node
-                names are not found in the skeleton, or if there is more than one
-                skeleton in the `Labels` but it is not specified.
+                names are not found in the skeleton, if there is more than one
+                skeleton in the `Labels` but it is not specified, or if an instance
+                has points for nodes that are no longer in the skeleton.
 
         Notes:
             This method is recommended over `Skeleton.rename_nodes` as it will update
             all instances in the labels to reflect the new node names.
+
+            Instances also get a point for each node that was added to the skeleton
+            after they were created (see `Instance.update_skeleton`).
 
         Example:
             >>> labels = Labels(skeletons=[Skeleton(["A", "B", "C"])])
@@ -2916,12 +2920,49 @@ class Labels:
                 )
             skeleton = self.skeleton
 
+        # Points are matched to nodes by name, so add the missing ones before the names
+        # change.
+        self._add_missing_points(skeleton)
         skeleton.rename_nodes(name_map)
 
         # Update instances.
         for inst in self.instances:
             if inst.skeleton == skeleton:
                 inst.points["name"] = inst.skeleton.node_names
+
+    def _add_missing_points(self, skeleton: Skeleton | None = None):
+        """Give instances a point for each node added to their skeleton.
+
+        `Skeleton.add_node` does not know which instances use the skeleton, so they
+        keep the points of the nodes it had before. The new points are filled as in
+        `Instance.update_skeleton`. Instances with a point per node are not changed.
+
+        Args:
+            skeleton: Only update instances with this `Skeleton`. If `None` (the
+                default), update all instances.
+
+        Raises:
+            ValueError: If an instance does not have one point per node, and has
+                points for nodes that are not in its skeleton (for example, after
+                `Skeleton.remove_node`). Updating it would drop those points.
+        """
+        for inst in self.instances:
+            if skeleton is not None and inst.skeleton != skeleton:
+                continue
+            if len(inst.points) == len(inst.skeleton):
+                continue
+            unknown = [
+                name for name in inst.points["name"] if name not in inst.skeleton
+            ]
+            if unknown:
+                raise ValueError(
+                    f"An instance has {len(inst.points)} points, but its skeleton has "
+                    f"{len(inst.skeleton)} nodes and none named {unknown}. Change "
+                    "skeletons with the methods of `Labels` to keep instances up to "
+                    "date, or call `Instance.update_skeleton()` to drop the points of "
+                    "nodes that are not in the skeleton."
+                )
+            inst.update_skeleton()
 
     def remove_nodes(self, nodes: list[NodeOrIndex], skeleton: Skeleton | None = None):
         """Remove nodes from the skeleton.
