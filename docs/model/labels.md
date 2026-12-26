@@ -250,6 +250,12 @@ labels.rename_nodes({"old_name": "new_name"})
 labels.rename_nodes(["head", "body", "tail"])
 ```
 
+**Adding nodes** is done on the skeleton. Existing instances get a hidden point with no location for each new node the next time you call `labels.rename_nodes` or save an SLP file:
+
+```python
+labels.skeleton.add_node("new_node")
+```
+
 **Removing nodes** deletes nodes (and their associated edges and symmetries) from the skeleton and all instances:
 
 ```python
