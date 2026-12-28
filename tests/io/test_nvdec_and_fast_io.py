@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import h5py
@@ -13,7 +14,7 @@ import pytest
 import sleap_io as sio
 from sleap_io.io.nvdec import NVDECVideoReader, is_nvdec_available, probe_nvdec
 from sleap_io.io.video_reading import MediaVideo
-from tests.fixtures.videos import VFR_VIDEO_FRAMES, vfr_marker
+from tests.fixtures.videos import VFR_MARKER_BLOCK, VFR_VIDEO_FRAMES, vfr_marker
 
 
 def _make_synthetic_mp4(
@@ -894,6 +895,43 @@ def test_pyav_random_access_open_gop(tmp_path):
         inds = [35, 11, 47, 23]
         buf = np.empty((4, 160, 160, 1), dtype=np.uint8)
         np.testing.assert_array_equal(backend.read_batch_into(inds, buf), ref[inds])
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize(
+    "codec, rate", [("libx264", 30), ("mpeg4", Fraction(30001, 1000))]
+)
+def test_pyav_random_access_avi_without_b_frames(tmp_path, codec, rate):
+    """AVI seeks match a sequential decode despite a PTS offset or rounded rate."""
+    av = pytest.importorskip("av")
+    path = tmp_path / "numbered.avi"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream(codec, rate=rate)
+        stream.width, stream.height = 8 * VFR_MARKER_BLOCK, 32
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"g": "15", "bf": "0"}
+        for i in range(48):
+            bits = np.unpackbits(np.uint8(i), bitorder="little")
+            img = np.tile(np.repeat(bits * 255, VFR_MARKER_BLOCK), (32, 1))
+            frame = av.VideoFrame.from_ndarray(img, format="gray")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+    with av.open(str(path)) as container:
+        ref = [
+            vfr_marker(f.to_ndarray(format="gray")) for f in container.decode(video=0)
+        ]
+    assert ref == list(range(48))
+
+    backend = MediaVideo(str(path), plugin="pyav", grayscale=True)
+    try:
+        inds = [35, 17, 35, 0, 47, 3]
+        assert [vfr_marker(backend.get_frame(i)) for i in inds] == inds
+        buf = np.empty((len(inds), 32, 8 * VFR_MARKER_BLOCK, 1), dtype=np.uint8)
+        assert [vfr_marker(f) for f in backend.read_batch_into(inds, buf)] == inds
     finally:
         backend.close()
 
