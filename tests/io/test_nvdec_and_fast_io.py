@@ -899,19 +899,15 @@ def test_pyav_random_access_open_gop(tmp_path):
         backend.close()
 
 
-@pytest.mark.parametrize(
-    "codec, rate", [("libx264", 30), ("mpeg4", Fraction(30001, 1000))]
-)
-def test_pyav_random_access_avi_without_b_frames(tmp_path, codec, rate):
-    """AVI seeks match a sequential decode despite a PTS offset or rounded rate."""
+def _write_numbered_video(path, n_frames, *, codec="libx264", rate=30, gop=15) -> None:
+    """Write a video without B-frames whose frames show their own index."""
     av = pytest.importorskip("av")
-    path = tmp_path / "numbered.avi"
     with av.open(str(path), "w") as container:
         stream = container.add_stream(codec, rate=rate)
         stream.width, stream.height = 8 * VFR_MARKER_BLOCK, 32
         stream.pix_fmt = "yuv420p"
-        stream.options = {"g": "15", "bf": "0"}
-        for i in range(48):
+        stream.options = {"g": str(gop), "bf": "0"}
+        for i in range(n_frames):
             bits = np.unpackbits(np.uint8(i), bitorder="little")
             img = np.tile(np.repeat(bits * 255, VFR_MARKER_BLOCK), (32, 1))
             frame = av.VideoFrame.from_ndarray(img, format="gray")
@@ -924,16 +920,60 @@ def test_pyav_random_access_avi_without_b_frames(tmp_path, codec, rate):
         ref = [
             vfr_marker(f.to_ndarray(format="gray")) for f in container.decode(video=0)
         ]
-    assert ref == list(range(48))
+    assert ref == list(range(n_frames))
 
+
+def _assert_random_access(path, inds) -> None:
+    """Check that the pyav backend reads the frames at `inds`, singly and batched."""
     backend = MediaVideo(str(path), plugin="pyav", grayscale=True)
     try:
-        inds = [35, 17, 35, 0, 47, 3]
         assert [vfr_marker(backend.get_frame(i)) for i in inds] == inds
         buf = np.empty((len(inds), 32, 8 * VFR_MARKER_BLOCK, 1), dtype=np.uint8)
         assert [vfr_marker(f) for f in backend.read_batch_into(inds, buf)] == inds
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize(
+    "codec, rate", [("libx264", 30), ("mpeg4", Fraction(30001, 1000))]
+)
+def test_pyav_random_access_avi_without_b_frames(tmp_path, codec, rate):
+    """AVI seeks match a sequential decode despite a PTS offset or rounded rate."""
+    path = tmp_path / "numbered.avi"
+    _write_numbered_video(path, 48, codec=codec, rate=rate)
+    _assert_random_access(path, [35, 17, 35, 0, 47, 3])
+
+
+def test_pyav_random_access_avi_all_marked_keyframes(tmp_path):
+    """AVI seeks are right when the index marks every frame as a keyframe.
+
+    A seek then lands on a frame that cannot be decoded by itself. The decoder skips
+    to the next real keyframe, or to the end of the file if there is none.
+    """
+    path = tmp_path / "numbered.avi"
+    _write_numbered_video(path, 48)
+    data = bytearray(path.read_bytes())
+    index = data.rindex(b"idx1")
+    size = int.from_bytes(data[index + 4 : index + 8], "little")
+    # Entries are (chunk id, flags, offset, size), 4 bytes each; 0x10 is a keyframe.
+    flags = range(index + 12, index + 8 + size, 16)
+    assert len(flags) == 48 and not all(data[i] & 0x10 for i in flags)
+    for i in flags:
+        data[i] |= 0x10
+    path.write_bytes(data)
+    _assert_random_access(path, [35, 17, 47, 0, 46, 15, 3])
+
+
+@pytest.mark.parametrize("rate", [30, 60, Fraction(30000, 1001)])
+def test_pyav_random_access_mkv_rounded_timestamps(tmp_path, rate):
+    """MKV seeks are right when a keyframe's timestamp was rounded down.
+
+    MKV stores milliseconds. At 30 fps, frame 31 is at 1033 ms, which is less than 31
+    frame durations, so the keyframe used to be taken for frame 30.
+    """
+    path = tmp_path / "numbered.mkv"
+    _write_numbered_video(path, 160, rate=rate, gop=31)
+    _assert_random_access(path, [32, 31, 159, 70, 0, 100, 130, 62, 30])
 
 
 def test_pyav_random_access_avi_with_b_frames(tmp_path):

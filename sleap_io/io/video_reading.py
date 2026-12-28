@@ -477,19 +477,27 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
             while True:
                 index_pts = int(seek_index * pts_delta)
                 self._container.seek(index_pts, stream=stream)
-                if avi:
+                # The first frame that decodes, not the first packet: some AVI files
+                # mark every frame as a keyframe, and the decoder then skips ahead to
+                # a real one, or to the end of the file.
+                keyframe = next(self._container.decode(video=0), None)
+                if keyframe is None:
+                    keyframe_index = index + 1  # Too far ahead.
+                elif avi:
                     # FFmpeg sets AVI video packet DTS to the frame offset.
                     # Without B-frames this is the display index, even when
                     # the guessed rate is rounded or H.264 PTS starts at 1.
-                    keyframe_index = next(self._container.demux(stream)).dts
+                    keyframe_index = keyframe.dts
                     if keyframe_index is None:
                         index_pts = keyframe_index = 0
                 else:
-                    keyframe = next(self._container.decode(video=0))
+                    # Rounded to the nearest frame, as containers round timestamps:
+                    # MKV stores milliseconds, so at 30 fps frame 31 is at 1033, just
+                    # under 31 frame durations.
                     keyframe_pts = int(
                         keyframe.pts * keyframe.time_base / stream.time_base
                     )
-                    keyframe_index = keyframe_pts // pts_delta
+                    keyframe_index = round(keyframe_pts / pts_delta)
                 if keyframe_index <= index or seek_index == 0:
                     break
                 # The seek goes by where frames are stored, so a frame that is
