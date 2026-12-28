@@ -70,14 +70,26 @@ if "av" in sys.modules:  # pragma: no branch - pyav is an optional extra
                     return
 
             stream = self._video_stream
-            pts_delta = (1 / stream.guessed_rate) / stream.time_base
+            avi = (
+                self._container.format.name == "avi"
+                and not stream.codec_context.has_b_frames
+            )
+            pts_delta = 1 if avi else (1 / stream.guessed_rate) / stream.time_base
             index_pts = int(index * pts_delta)
 
             # Find the keyframe at or before the requested frame, and its index.
             self._container.seek(index_pts, stream=stream)
-            keyframe = next(self._container.decode(video=0))
-            keyframe_pts = int(keyframe.pts * keyframe.time_base / stream.time_base)
-            keyframe_index = keyframe_pts // pts_delta
+            if avi:
+                # FFmpeg sets AVI video packet DTS to the frame offset.
+                # Without B-frames this is the display index, even when
+                # the guessed rate is rounded or H.264 PTS starts at 1.
+                keyframe_index = next(self._container.demux(stream)).dts
+                if keyframe_index is None:
+                    index_pts = keyframe_index = 0
+            else:
+                keyframe = next(self._container.decode(video=0))
+                keyframe_pts = int(keyframe.pts * keyframe.time_base / stream.time_base)
+                keyframe_index = keyframe_pts // pts_delta
 
             # Seek back to it with a new iterator, then decode up to the frame.
             self._container.seek(index_pts, stream=stream)
