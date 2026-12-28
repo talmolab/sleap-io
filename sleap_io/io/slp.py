@@ -14458,6 +14458,11 @@ def write_labels(
         as it was. Replacing a file therefore needs room for both copies until the
         save is done.
 
+        Instances of `labels` get a point for each node that was added to their
+        skeleton after they were created (see `Instance.update_skeleton`). If an
+        instance has points for nodes that are no longer in its skeleton instead, a
+        `ValueError` is raised before anything is written.
+
         When a package is saved over itself, the videos of `labels` that read
         their frames from it are pointed at the new file's contents, since the
         new file may store other frames, or the same frames in other places.
@@ -14490,6 +14495,10 @@ def write_labels(
         raise ValueError(
             f"compression must be one of {_COMPRESSION_MODES}, got {compression!r}."
         )
+    # Instances need a point per node, or the file can't be loaded again. The new
+    # points can be unlabeled, so add them before the layout is decided.
+    if not labels.is_lazy:
+        labels._add_missing_points()
     # Decide the layout once, before anything is written: every table writer below
     # follows it, and the format number written matches it.
     legacy_format = (

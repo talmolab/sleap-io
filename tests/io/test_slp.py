@@ -557,6 +557,63 @@ def test_write_labels(centered_pair, slp_real_data, tmp_path):
         assert len(saved_labels.suggestions) == len(labels.suggestions)
 
 
+def _labels_with_added_node() -> Labels:
+    """Return labels whose skeleton got a node after the instances were made."""
+    skel = Skeleton(["a", "b"])
+    points = np.array([[1.0, 2.0], [3.0, 4.0]])
+    insts = [
+        Instance.from_numpy(points, skeleton=skel),
+        PredictedInstance.from_numpy(points, skeleton=skel, score=0.5),
+    ]
+    video = Video("video.mp4", open_backend=False)
+    labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=insts)])
+    skel.add_node("c")
+    return labels
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("slp_version", ["v2", "v3"])
+@pytest.mark.parametrize("rename", [False, True])
+def test_save_after_add_node(tmp_path, rename, slp_version, lazy):
+    """Labels saved after adding a node to a skeleton in use load again (#595)."""
+    labels = _labels_with_added_node()
+    if rename:
+        labels.rename_nodes({"c": "tail"})
+    path = tmp_path / "test.slp"
+    labels.save(path, slp_version=slp_version)
+
+    loaded = load_slp(path, lazy=lazy, open_videos=False)
+    assert loaded.skeleton.node_names == ["a", "b", "tail" if rename else "c"]
+    assert [type(inst) for inst in loaded[0].instances] == [Instance, PredictedInstance]
+    for inst in loaded[0].instances:
+        assert_equal(inst.numpy(), [[1, 2], [3, 4], [np.nan, np.nan]])
+
+
+@pytest.mark.usefixtures("v3_defaults")
+def test_save_after_add_node_unlabeled(tmp_path):
+    """The added points count when the layout is chosen: unlabeled ones need 3.0."""
+    path = tmp_path / "test.slp"
+    _labels_with_added_node().save(path)
+    for inst in load_slp(path, open_videos=False)[0].instances:
+        assert inst.point_states[2] == PointState.UNLABELED
+
+    with pytest.raises(ValueError, match="unlabeled"):
+        _labels_with_added_node().save(tmp_path / "v2.slp", slp_version="v2")
+
+
+def test_save_refuses_points_of_removed_nodes(tmp_path):
+    """Points of a node missing from the skeleton stop the save, not the next load."""
+    path = tmp_path / "test.slp"
+    labels = _labels_with_added_node()
+    labels.save(path)
+    saved = path.read_bytes()
+
+    labels.skeleton.remove_node("a")
+    with pytest.raises(ValueError, match=r"none named \['a'\]"):
+        labels.save(path)
+    assert path.read_bytes() == saved
+
+
 @pytest.mark.usefixtures("v3_defaults")
 def test_negative_frames_roundtrip(tmp_path):
     """Test that negative frames survive save/load cycle."""
