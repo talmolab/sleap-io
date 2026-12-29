@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 
 from sleap_io.io._remote import _mask_url_credentials, _mask_url_credentials_deep
+from sleap_io.model.instance import PredictedInstance
 from sleap_io.model.labels import Labels, SuggestionFrame
 from sleap_io.model.skeleton import Skeleton
 from sleap_io.model.video import Video
@@ -511,7 +512,10 @@ def _write_dlc(
             else:
                 ind_name = None
 
-            pts = inst.numpy()
+            if isinstance(inst, PredictedInstance):
+                pts = inst.numpy(scores=include_score)
+            else:
+                pts = inst.numpy()
             for node_idx, node in enumerate(skeleton.nodes):
                 pt = pts[node_idx] if node_idx < len(pts) else [np.nan, np.nan]
                 x, y = pt[:2] if len(pt) >= 2 else (np.nan, np.nan)
