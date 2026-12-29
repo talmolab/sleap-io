@@ -14472,6 +14472,68 @@ def _set_legacy_instance_columns(path, **columns) -> None:
         f["instances"][...] = instances
 
 
+@pytest.mark.parametrize("slp_version", ["v2", "v3"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_shifted_point_spans_report_both_instances(
+    tmp_path: Path, slp_version: str, lazy: bool
+) -> None:
+    """A shifted boundary leaves all four prediction points in bounds."""
+    path = tmp_path / "shifted.slp"
+    labels = _labels_with_links()
+    labels[2].frame_idx = 37
+    save_slp(labels, path, slp_version=slp_version)
+    # Rows 0 and 2 are predictions, separated by a user instance in row 1.
+    columns = {"point_id_start": [0, 0, 1], "point_id_end": [1, 2, 4]}
+    if slp_version == "v2":
+        _set_legacy_instance_columns(path, **columns)
+    else:
+        for name, values in columns.items():
+            _corrupt_columns(path, "instances", name, values)
+
+    with pytest.raises(ValueError, match="inconsistent point spans") as exc:
+        load_slp(path, lazy=lazy)
+    message = str(exc.value)
+    assert "2 affected" in message
+    assert "row 0 (video=0, frame_idx=0): /pred_points span 1, expected 2" in message
+    assert "row 2 (video=0, frame_idx=37): /pred_points span 3, expected 2" in message
+
+
+def test_user_point_spans_use_per_instance_node_counts(tmp_path: Path) -> None:
+    """Different skeletons can legally have different point counts."""
+    path = tmp_path / "mixed.slp"
+    labels = _labels_on_skeletons([Skeleton(["a"]), Skeleton(["b", "c", "d"])])
+    save_slp(labels, path, slp_version="v3")
+    assert len(load_slp(path)[0].instances) == 2
+
+    _corrupt_columns(path, "instances", "point_id_end", [1, 3])
+    with pytest.raises(ValueError, match="1 affected") as exc:
+        load_slp(path)
+    assert "row 1 (video=0, frame_idx=0): /points span 2, expected 3" in str(exc.value)
+
+
+def test_point_span_diagnostic_limits_examples(tmp_path: Path) -> None:
+    """Count every mismatch but keep the error bounded on large files."""
+    path = tmp_path / "many.slp"
+    labels = _labels_on_skeletons([Skeleton(["a", "b"])])
+    skeleton = labels.skeletons[0]
+    labels[0].instances.extend(Instance.empty(skeleton) for _ in range(6))
+    save_slp(labels, path, slp_version="v3")
+    _corrupt_columns(path, "instances", "point_id_end", np.arange(1, 14, 2))
+    with pytest.raises(ValueError, match="7 affected") as exc:
+        load_slp(path)
+    assert str(exc.value).count("frame_idx=") == 5
+
+
+def test_point_span_with_invalid_legacy_frame_id(tmp_path: Path) -> None:
+    """An invalid legacy frame link must not point at an unrelated frame."""
+    path = tmp_path / "bad_frame.slp"
+    save_slp(_labels_with_links(), path, slp_version="v2")
+    _set_legacy_instance_columns(path, frame_id=[0, 0, 9], point_id_end=[2, 2, 3])
+    with pytest.warns(UserWarning, match="frame_id disagrees"):
+        with pytest.raises(ValueError, match="invalid frame_id"):
+            load_slp(path)
+
+
 @pytest.mark.parametrize("track", [-2, 1, 7])
 @pytest.mark.parametrize("lazy", [False, True])
 def test_corrupt_legacy_track_warns_and_reads_as_no_track(tmp_path, track, lazy):
