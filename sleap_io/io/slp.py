@@ -6027,6 +6027,52 @@ def _normalize_frames(
     return rows, id_map
 
 
+def _check_point_spans(
+    labels_path: str,
+    instances: np.ndarray,
+    frames: np.ndarray,
+    skeletons: list[Skeleton],
+) -> None:
+    """Reject point spans that cannot be mapped to the instance's skeleton.
+
+    A shifted boundary can leave both ranges in bounds and the total unchanged.
+    Padding or truncating either range would assign coordinates to the wrong nodes.
+    """
+    types = instances["instance_type"]
+    skeleton = instances["skeleton"]
+    counts = np.asarray([len(s.nodes) for s in skeletons], dtype="i8")
+    spans = instances["point_id_end"] - instances["point_id_start"]
+
+    # Readers skip unknown types. A bad legacy skeleton reference has its own
+    # diagnostic and must not be used as an index here.
+    known = (types == InstanceType.USER) | (types == InstanceType.PREDICTED)
+    valid = known & (skeleton >= 0) & (skeleton < len(counts))
+    mismatch = np.zeros(len(instances), dtype=bool)
+    mismatch[valid] = spans[valid] != counts[skeleton[valid]]
+    rows = np.flatnonzero(mismatch)
+    if rows.size == 0:
+        return
+
+    # Limit the message even when a large file has many shifted boundaries.
+    examples = []
+    for row in rows[:5]:
+        frame_id = instances["frame_id"][row]
+        if 0 <= frame_id < len(frames):
+            frame = frames[frame_id]
+            location = f"video={frame['video']}, frame_idx={frame['frame_idx']}"
+        else:
+            location = f"invalid frame_id={frame_id}"
+        table = "points" if types[row] == InstanceType.USER else "pred_points"
+        examples.append(
+            f"row {row} ({location}): /{table} span {spans[row]}, "
+            f"expected {counts[skeleton[row]]} nodes for skeleton {skeleton[row]}"
+        )
+    raise ValueError(
+        f"{_redact_names(labels_path)} has inconsistent point spans in /instances "
+        f"({len(rows)} affected): " + "; ".join(examples)
+    )
+
+
 def _check_pose_tables(
     labels_path: str,
     instances: np.ndarray,
@@ -6427,7 +6473,7 @@ def _read_pose_tables(
     f: h5py.File,
     videos: list[Video],
     *,
-    n_skeletons: int,
+    skeletons: list[Skeleton],
     n_tracks: int,
 ) -> _PoseTables:
     """Read, normalise and check `/points`, `/pred_points`, `/instances`, `/frames`.
@@ -6437,12 +6483,13 @@ def _read_pose_tables(
     by default (see `_normalize_points`), and `/negative_frames` is read
     into `is_negative` for 2.x frame tables. The range
     checks (`_check_pose_tables`) raise for 3.0 tables and warn for 2.x ones.
+    A point span inconsistent with its skeleton raises for both layouts.
 
     Args:
         labels_path: Path or URL of the file.
         f: The open file.
         videos: The file's videos (see `read_videos`).
-        n_skeletons: Number of skeletons in the file (see `read_skeletons`).
+        skeletons: The file's skeletons (see `read_skeletons`).
         n_tracks: Number of tracks in the file (see `read_tracks`).
 
     Returns:
@@ -6487,10 +6534,11 @@ def _read_pose_tables(
         n_points=len(points),
         n_pred_points=len(pred_points),
         n_videos=len(videos),
-        n_skeletons=n_skeletons,
+        n_skeletons=len(skeletons),
         n_tracks=n_tracks,
         strict=not (inst_legacy or frame_legacy),
     )
+    _check_point_spans(labels_path, instances, frames, skeletons)
     if inst_legacy:
         # A 2.x track or `from_predicted` link that names no row has always been
         # read as none (after the warning above). Store it as none too, so that
@@ -9504,7 +9552,7 @@ def _read_labels_lazy_from_open_file(
     tracks = read_tracks(labels_path, _hdf5_file=f)
     # Read the raw pose tables (normalised and checked, see `_read_pose_tables`).
     tables = _read_pose_tables(
-        labels_path, f, videos, n_skeletons=len(skeletons), n_tracks=len(tracks)
+        labels_path, f, videos, skeletons=skeletons, n_tracks=len(tracks)
     )
     frames_data = tables.frames
     identities = read_identities(labels_path, _hdf5_file=f)
@@ -12338,7 +12386,7 @@ def _read_labels_from_open_file(
     )
     skeletons = read_skeletons(labels_path, _hdf5_file=f)
     tables = _read_pose_tables(
-        labels_path, f, videos, n_skeletons=len(skeletons), n_tracks=len(tracks)
+        labels_path, f, videos, skeletons=skeletons, n_tracks=len(tracks)
     )
     point_owners: list = []
     # One entry per /instances row (None for rows of an unknown type), so links to
