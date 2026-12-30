@@ -1507,7 +1507,9 @@ class Labels:
             `(n_frames, n_tracks, n_nodes)` holding `PointState` values. Slots
             without an instance are `PointState.UNLABELED`.
 
-            If this is a single instance project, a track does not need to be assigned.
+            If this is a single instance project with at most one track, a track does
+            not need to be assigned. With 2+ tracks, each track keeps its own column
+            even if the tracks never appear in the same frame.
 
             When `user_instances=False`, only predicted instances will be returned.
             When `user_instances=True`, user instances will be preferred over predicted
