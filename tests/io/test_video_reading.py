@@ -2,6 +2,7 @@
 
 import copy
 import pickle
+from fractions import Fraction
 from pathlib import Path
 
 import attrs
@@ -1380,6 +1381,41 @@ def test_pyav_plugin_seek_without_constant_framerate(tmp_path):
     with iio.imopen(path, "r", plugin=video_reading._PyAVPlugin) as reader:
         for i in [2, 4, 1, 5, 0]:
             assert_equal(reader.read(index=i, constant_framerate=False), expected[i])
+
+
+@pytest.mark.parametrize(
+    "codec, rate", [("libx264", 30), ("mpeg4", Fraction(30001, 1000))]
+)
+def test_media_video_pyav_random_access_avi(tmp_path, codec, rate):
+    """AVI seeks match a sequential decode despite a PTS offset or rounded rate."""
+    av = pytest.importorskip("av")
+    n_frames, block = 48, 12
+    path = (tmp_path / "numbered.avi").as_posix()
+    with av.open(path, "w") as container:
+        stream = container.add_stream(codec, rate=rate)
+        stream.width, stream.height = 8 * block, 32
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"g": "15", "bf": "0"}
+        for i in range(n_frames):
+            # Each frame shows its own index in binary, as 8 dark or bright blocks.
+            img = np.tile(np.repeat(np.unpackbits(np.uint8(i)) * 255, block), (32, 1))
+            frame = av.VideoFrame.from_ndarray(img, format="gray")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+    def shown_index(img):
+        return int(np.packbits(img.squeeze()[16, block // 2 :: block] > 128)[0])
+
+    with av.open(path) as container:
+        frames = [f.to_ndarray(format="gray") for f in container.decode(video=0)]
+    assert [shown_index(f) for f in frames] == list(range(n_frames))
+
+    backend = MediaVideo(path, plugin="pyav", grayscale=True)
+    inds = [35, 17, 35, 0, 47, 3]
+    assert [shown_index(backend.get_frame(i)) for i in inds] == inds
+    assert [shown_index(f) for f in backend.get_frames(inds)] == inds
 
 
 def test_load_video_av1_one_frame(av1_one_frame_video_path):
