@@ -7,6 +7,8 @@ landmark coordinates.
 
 from __future__ import annotations
 
+import math
+
 import attrs
 import numpy as np
 
@@ -51,6 +53,8 @@ class Transform:
     ) -> tuple[int, int, float, float]:
         """Compute output size and center offset for rotation.
 
+        The size equals the frame size that PIL `Image.rotate(expand=True)` returns.
+
         Args:
             width: Pre-rotation width.
             height: Pre-rotation height.
@@ -62,13 +66,26 @@ class Transform:
         if self.rotate is None or self.rotate == 0 or self.clip_rotation:
             return (width, height, 0.0, 0.0)
 
-        angle_rad = np.radians(abs(self.rotate))
-        cos_a = abs(np.cos(angle_rad))
-        sin_a = abs(np.sin(angle_rad))
-
-        # New bounding box dimensions
-        new_width = int(np.ceil(width * cos_a + height * sin_a))
-        new_height = int(np.ceil(width * sin_a + height * cos_a))
+        # Mirror PIL `Image.rotate(expand=True)`, which `rotate_frame` calls with
+        # the negated angle. At multiples of 90 degrees PIL transposes the image.
+        # At other angles it rotates the corners of the (0, 0)-(w, h) rectangle
+        # about (w / 2, h / 2) and takes ceil(max) - floor(min) per axis, with the
+        # sine and cosine rounded to 15 digits.
+        angle = (-self.rotate) % 360.0
+        if angle in (180.0, 0.0):
+            return (width, height, 0.0, 0.0)
+        if angle in (90.0, 270.0):
+            return (height, width, (height - width) / 2, (width - height) / 2)
+        angle = -math.radians(angle)
+        cos_a = round(math.cos(angle), 15)
+        sin_a = round(math.sin(angle), 15)
+        cx, cy = width / 2, height / 2
+        xs, ys = [], []
+        for x, y in ((0, 0), (width, 0), (width, height), (0, height)):
+            xs.append(cos_a * (x - cx) + sin_a * (y - cy) + cx)
+            ys.append(-sin_a * (x - cx) + cos_a * (y - cy) + cy)
+        new_width = math.ceil(max(xs)) - math.floor(min(xs))
+        new_height = math.ceil(max(ys)) - math.floor(min(ys))
 
         # Offset to center the rotated image in the new canvas
         offset_x = (new_width - width) / 2
