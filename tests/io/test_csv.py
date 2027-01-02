@@ -9,7 +9,7 @@ import pytest
 import sleap_io as sio
 from sleap_io.codecs import to_dataframe
 from sleap_io.io import csv
-from sleap_io.model.instance import Instance
+from sleap_io.model.instance import Instance, PredictedInstance
 from sleap_io.model.labeled_frame import LabeledFrame
 from sleap_io.model.labels import Labels
 from sleap_io.model.skeleton import Skeleton
@@ -318,6 +318,37 @@ class TestDLCFormat:
         assert df.columns.names == ["scorer", "individuals", "bodyparts", "coords"]
         assert "animal1" in df.columns.get_level_values(1)
         assert "animal2" in df.columns.get_level_values(1)
+
+    @pytest.mark.parametrize("n_tracks", [1, 2])
+    def test_write_dlc_likelihood(self, tmp_path, simple_skeleton, n_tracks):
+        """Test that point scores are written to the likelihood column."""
+        tracks = [sio.Track(f"animal{i}") for i in range(n_tracks)]
+        instances = [
+            PredictedInstance.from_numpy(
+                np.array([[10.0, 20.0], [30.0, 40.0]]),
+                skeleton=simple_skeleton,
+                point_scores=np.array([0.9, 0.25]) / (i + 1),
+                score=0.5,
+                track=track,
+            )
+            for i, track in enumerate(tracks)
+        ]
+        video = Video(str(tmp_path / "video.mp4"))
+        labels = Labels([LabeledFrame(video=video, frame_idx=0, instances=instances)])
+
+        csv_path = tmp_path / "test.csv"
+        csv.write_labels(labels, csv_path, format="dlc")
+
+        header = [0, 1, 2] if n_tracks == 1 else [0, 1, 2, 3]
+        df = pd.read_csv(csv_path, header=header, index_col=0)
+        likelihood = df.xs("likelihood", axis=1, level="coords").to_numpy()
+        np.testing.assert_allclose(
+            likelihood, [[0.9, 0.25, 0.45, 0.125][: n_tracks * 2]]
+        )
+
+        csv.write_labels(labels, csv_path, format="dlc", include_score=False)
+        df = pd.read_csv(csv_path, header=header, index_col=0)
+        assert set(df.columns.get_level_values("coords")) == {"x", "y"}
 
     def test_read_dlc_format_existing_fixture(self, dlc_testdata):
         """Test reading existing DLC fixture."""
